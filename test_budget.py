@@ -217,6 +217,11 @@ def test_binary_log_variants() -> None:
     row = main.forecast_log_row(question, [dict(arm, individual=[0, 1], final=0.01)])
     assert math.isclose(row["variants"]["logit_mean"], 0.5)
     assert row["variants"]["clamp_03_97"] == 0.03
+    for bad in (math.nan, math.inf, -math.inf):
+        row = main.forecast_log_row(question, [dict(arm, individual=[0.5, bad])])
+        assert row["variants"] == {"clamp_03_97": 0.97}
+        row = main.forecast_log_row(question, [dict(arm, individual=[bad], final=bad)])
+        assert "variants" not in row
     multiple_choice = main.MultipleChoiceQuestion(question_text="Which?", options=["a", "b"])
     row = main.forecast_log_row(multiple_choice, [arm, shadow])
     assert row.keys().isdisjoint({"variants", "variants_shadow"})
@@ -328,6 +333,80 @@ def test_prompt_v2_main_research_failure() -> None:
         assert row.keys().isdisjoint({"variants", "variants_shadow"})
 
 
+def test_duplicate_question_gets_its_own_research() -> None:
+    bot = main.make_bot("none", publish=False)
+    shadow = main.make_bot("none", publish=False, research_source=bot)
+    bot.shadow_bot = shadow
+    question_id = 2
+    question = main.BinaryQuestion(question_text="Will X happen?", id_of_question=question_id)
+
+    async def run():
+        first_started = asyncio.Event()
+        finish_first = asyncio.Event()
+        futures = []
+
+        async def fetch(_question):
+            futures.append(bot._shared_research[question_id])
+            if len(futures) == 1:
+                first_started.set()
+                await finish_first.wait()
+            return f"Research for invocation {len(futures)}"
+
+        prediction = main.ReasonedPrediction(prediction_value=0.4, reasoning="Offline")
+        with (
+            patch.object(bot, "_fetch_research", side_effect=fetch),
+            patch.object(bot, "_run_forecast_on_binary", return_value=prediction) as main_forecast,
+            patch.object(shadow, "_run_forecast_on_binary", return_value=prediction) as shadow_forecast,
+        ):
+            first = asyncio.create_task(bot._run_individual_question(question))
+            await first_started.wait()
+            second = asyncio.create_task(bot._run_individual_question(question))
+            await asyncio.sleep(0)
+            finish_first.set()
+            reports = await asyncio.gather(first, second)
+            reports.append(await bot._run_individual_question(question))
+            assert [report.prediction for report in reports] == [0.4] * 3
+            expected = [
+                f"Research for invocation {i}"
+                for i in range(1, 4)
+                for _ in range(main.PREDICTIONS_PER_QUESTION)
+            ]
+            for arm in (main_forecast, shadow_forecast):
+                assert [call.args[1] for call in arm.await_args_list] == expected
+        assert len(set(futures)) == 3
+        assert not bot._shared_research
+        assert not bot._active_shadow_runs
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "log.jsonl"
+        with patch.object(main, "FORECAST_LOG_PATH", path):
+            asyncio.run(asyncio.wait_for(run(), timeout=5))
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 3
+    for row in rows:
+        for arm in row["arms"]:
+            assert arm["ok"] and arm["individual"] == [0.4] * main.PREDICTIONS_PER_QUESTION
+
+
+def test_make_bot_disables_summary_llm_for_both_arms() -> None:
+    bot = main.make_bot("none", publish=False)
+    shadow = main.make_bot("none", publish=False, research_source=bot)
+    question = main.BinaryQuestion(question_text="Will X happen?")
+
+    async def run():
+        for arm in (bot, shadow):
+            with patch.object(arm, "get_llm") as get_llm:
+                get_llm.return_value.invoke = AsyncMock(return_value="Mock summary")
+                assert await arm.summarize_research(question, "Offline research") == (
+                    "Summarize research was disabled for this run"
+                )
+                get_llm.return_value.invoke.assert_not_awaited()
+                get_llm.assert_not_called()
+            assert not arm.use_research_summary_to_forecast
+
+    asyncio.run(run())
+
+
 if __name__ == "__main__":
     test_no_paid_research_without_asknews()
     test_cost_is_tracked_and_cap_stops_calls()
@@ -338,4 +417,6 @@ if __name__ == "__main__":
     test_binary_log_variants()
     test_prompt_v2_shares_research()
     test_prompt_v2_main_research_failure()
+    test_duplicate_question_gets_its_own_research()
+    test_make_bot_disables_summary_llm_for_both_arms()
     print("ok")

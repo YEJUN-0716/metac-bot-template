@@ -218,16 +218,21 @@ def forecast_log_row(question: MetaculusQuestion, arms: list[dict]) -> dict:
                 key = variant_keys[arm["role"]]
                 if not arm["ok"] or not arm["individual"]:
                     continue
-                clipped = [min(0.99, max(0.01, p)) for p in arm["individual"]]
-                mean_logit = math.fsum(math.log(p / (1 - p)) for p in clipped) / len(clipped)
-                variants = {
-                    "logit_mean": 1 / (1 + math.exp(-mean_logit)),
-                    "extremized_sqrt3": 1 / (1 + math.exp(-math.sqrt(3) * mean_logit)),
-                }
+                individual = arm["individual"]
+                variants = {}
+                if all(math.isfinite(p) for p in individual):
+                    clipped = [min(0.99, max(0.01, p)) for p in individual]
+                    mean_logit = math.fsum(math.log(p / (1 - p)) for p in clipped) / len(clipped)
+                    variants = {
+                        "logit_mean": 1 / (1 + math.exp(-mean_logit)),
+                        "extremized_sqrt3": 1 / (1 + math.exp(-math.sqrt(3) * mean_logit)),
+                    }
                 final = arm.get("final")
                 if type(final) in (int, float) and math.isfinite(final):
                     variants["clamp_03_97"] = min(0.97, max(0.03, final))
-                row[key] = variants
+                variants = {name: value for name, value in variants.items() if math.isfinite(value)}
+                if variants:
+                    row[key] = variants
             except Exception as e:  # A variant failure must not prevent writing the row.
                 logger.warning("Could not compute binary variants for %s: %s", question.page_url, e)
     return row
@@ -325,10 +330,9 @@ class FallTemplateBot2026(ForecastBot):
     def _shared_research(self) -> dict[int, asyncio.Future[str]]:
         return {}
 
-    def _shared_research_future(self, question_id: int) -> asyncio.Future[str]:
-        if question_id not in self._shared_research:
-            self._shared_research[question_id] = asyncio.get_running_loop().create_future()
-        return self._shared_research[question_id]
+    @cached_property
+    def _active_shadow_runs(self) -> dict[int, asyncio.Event]:
+        return {}
 
     async def _aggregate_predictions(self, predictions, question):
         # Keep the individual predictions so the log can store them too.
@@ -357,11 +361,26 @@ class FallTemplateBot2026(ForecastBot):
         if self.shadow_bot is None:
             return await super()._run_individual_question(question)
         question_id = question.id_of_question
+        # The SDK notepad and our log state also need one active pair per question.
+        while (previous := self._active_shadow_runs.get(question_id)) is not None:
+            await previous.wait()
+        finished = asyncio.Event()
+        self._active_shadow_runs[question_id] = finished
+        try:
+            return await self._run_question_pair(question)
+        finally:
+            self._active_shadow_runs.pop(question_id, None)
+            finished.set()
+
+    async def _run_question_pair(self, question: MetaculusQuestion):
+        question_id = question.id_of_question
         shared_research = (
-            self._shared_research_future(question_id)
+            asyncio.get_running_loop().create_future()
             if self.shadow_bot.research_source is self
             else None
         )
+        if shared_research is not None:
+            self._shared_research[question_id] = shared_research
         run_main_question = super()._run_individual_question
 
         async def run_main():
@@ -381,7 +400,7 @@ class FallTemplateBot2026(ForecastBot):
             if shared_research is not None:
                 if shared_research.done() and not shared_research.cancelled():
                     shared_research.exception()
-                self._shared_research.pop(question_id)
+                self._shared_research.pop(question_id, None)
         try:
             row = forecast_log_row(
                 question,
@@ -404,9 +423,10 @@ class FallTemplateBot2026(ForecastBot):
         question_id = question.id_of_question
         if self.research_source is not None:
             # The main and shadow share a semaphore. Wait outside it.
-            return await asyncio.shield(
-                self.research_source._shared_research_future(question_id)
-            )
+            shared_research = self.research_source._shared_research.get(question_id)
+            if shared_research is None:
+                raise RuntimeError("main research unavailable")
+            return await asyncio.shield(shared_research)
 
         shared_research = self._shared_research.get(question_id)
         try:
@@ -1017,6 +1037,36 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+def make_bot(
+    research: str,
+    publish: bool,
+    *,
+    research_source: FallTemplateBot2026 | None = None,
+) -> FallTemplateBot2026:
+    llms = budget_llms(research)
+    bot = FallTemplateBot2026(
+        research_reports_per_question=1,
+        predictions_per_research_report=PREDICTIONS_PER_QUESTION,
+        use_research_summary_to_forecast=False,
+        enable_summarize_research=False,
+        publish_reports_to_metaculus=publish,
+        folder_to_save_reports_to=None,
+        skip_previously_forecasted_questions=True,
+        extra_metadata_in_explanation=True,
+        llms=llms,
+    )
+    bot.research_source = research_source
+    if research_source is not None:
+        bot.prompt_version = "v2"
+    bot.arm_config = arm_config_name(
+        llms,
+        PREDICTIONS_PER_QUESTION,
+        shared_research=research_source is not None,
+        prompt_version=bot.prompt_version,
+    )
+    return bot
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
@@ -1039,36 +1089,6 @@ if __name__ == "__main__":
     check_environment(strict=True)
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
-
-    # Configure the bot. Models and research are pinned in budget_llms() above
-    # so the $5 OpenRouter balance lasts the season (see README "Budget mode").
-    def make_bot(
-        research: str,
-        publish: bool,
-        *,
-        research_source: FallTemplateBot2026 | None = None,
-    ) -> FallTemplateBot2026:
-        llms = budget_llms(research)
-        bot = FallTemplateBot2026(
-            research_reports_per_question=1,
-            predictions_per_research_report=PREDICTIONS_PER_QUESTION,
-            use_research_summary_to_forecast=False,
-            publish_reports_to_metaculus=publish,
-            folder_to_save_reports_to=None,
-            skip_previously_forecasted_questions=True,
-            extra_metadata_in_explanation=True,
-            llms=llms,
-        )
-        bot.research_source = research_source
-        if research_source is not None:
-            bot.prompt_version = "v2"
-        bot.arm_config = arm_config_name(
-            llms,
-            PREDICTIONS_PER_QUESTION,
-            shared_research=research_source is not None,
-            prompt_version=bot.prompt_version,
-        )
-        return bot
 
     template_bot = make_bot("auto", publish_to_metaculus)
     # Shadow arm only on scored questions (not test/cup runs). Never published.
