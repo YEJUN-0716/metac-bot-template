@@ -1048,7 +1048,7 @@ def make_bot(
         research_reports_per_question=1,
         predictions_per_research_report=PREDICTIONS_PER_QUESTION,
         use_research_summary_to_forecast=False,
-        enable_summarize_research=False,
+        enable_summarize_research=research_source is None,
         publish_reports_to_metaculus=publish,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,

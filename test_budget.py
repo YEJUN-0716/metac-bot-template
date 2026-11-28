@@ -355,6 +355,7 @@ def test_duplicate_question_gets_its_own_research() -> None:
         prediction = main.ReasonedPrediction(prediction_value=0.4, reasoning="Offline")
         with (
             patch.object(bot, "_fetch_research", side_effect=fetch),
+            patch.object(bot, "summarize_research", return_value="Offline summary"),
             patch.object(bot, "_run_forecast_on_binary", return_value=prediction) as main_forecast,
             patch.object(shadow, "_run_forecast_on_binary", return_value=prediction) as shadow_forecast,
         ):
@@ -388,21 +389,28 @@ def test_duplicate_question_gets_its_own_research() -> None:
             assert arm["ok"] and arm["individual"] == [0.4] * main.PREDICTIONS_PER_QUESTION
 
 
-def test_make_bot_disables_summary_llm_for_both_arms() -> None:
+def test_make_bot_enables_summary_llm_only_for_main_arm() -> None:
     bot = main.make_bot("none", publish=False)
     shadow = main.make_bot("none", publish=False, research_source=bot)
     question = main.BinaryQuestion(question_text="Will X happen?")
 
     async def run():
-        for arm in (bot, shadow):
-            with patch.object(arm, "get_llm") as get_llm:
-                get_llm.return_value.invoke = AsyncMock(return_value="Mock summary")
-                assert await arm.summarize_research(question, "Offline research") == (
-                    "Summarize research was disabled for this run"
-                )
-                get_llm.return_value.invoke.assert_not_awaited()
-                get_llm.assert_not_called()
-            assert not arm.use_research_summary_to_forecast
+        with patch.object(bot, "get_llm") as get_llm:
+            get_llm.return_value.invoke = AsyncMock(return_value="Mock summary")
+            assert await bot.summarize_research(question, "Offline research") == "Mock summary"
+            get_llm.assert_called_once_with("summarizer", "llm")
+            get_llm.return_value.invoke.assert_awaited_once()
+
+        with patch.object(shadow, "get_llm") as get_llm:
+            get_llm.return_value.invoke = AsyncMock()
+            assert await shadow.summarize_research(question, "Offline research") == (
+                "Summarize research was disabled for this run"
+            )
+            get_llm.assert_not_called()
+            get_llm.return_value.invoke.assert_not_awaited()
+
+        assert not bot.use_research_summary_to_forecast
+        assert not shadow.use_research_summary_to_forecast
 
     asyncio.run(run())
 
@@ -418,5 +426,5 @@ if __name__ == "__main__":
     test_prompt_v2_shares_research()
     test_prompt_v2_main_research_failure()
     test_duplicate_question_gets_its_own_research()
-    test_make_bot_disables_summary_llm_for_both_arms()
+    test_make_bot_enables_summary_llm_only_for_main_arm()
     print("ok")

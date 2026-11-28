@@ -50,6 +50,9 @@ function Get-GitOutput {
 $mutex = New-Object System.Threading.Mutex($false, "Global\metac-bot-minibench")
 $acquired = $false
 try {
+    if ($env:METAC_BOT_COMMAND) {
+        Write-RunLog "===== TEST HOOK ACTIVE: METAC_BOT_COMMAND=$env:METAC_BOT_COMMAND - NOT A REAL BOT RUN ====="
+    }
     try {
         $acquired = $mutex.WaitOne(0)
     } catch [System.Threading.AbandonedMutexException] {
@@ -79,7 +82,6 @@ try {
 
     try {
         if ($env:METAC_BOT_COMMAND) {
-            Write-RunLog "start METAC_BOT_COMMAND"
             $botExit = Invoke-LoggedNative powershell.exe @("-NoProfile", "-File", $env:METAC_BOT_COMMAND)
         } else {
             Write-RunLog "start main.py --mode minibench"
@@ -125,6 +127,7 @@ try {
                 Invoke-LoggedGit -C $wt clean -fd
                 Invoke-LoggedGit -C $wt checkout -B forecast-log origin/forecast-log
             } else {
+                Invoke-LoggedGit worktree prune --expire now
                 Invoke-LoggedGit worktree add -B forecast-log $wt origin/forecast-log
             }
 
@@ -151,14 +154,44 @@ try {
 
             $newRows = [Collections.Generic.List[string]]::new()
             $pendingContents = @{}
-            foreach ($path in $pendingLogs) {
-                $pendingContents[$path] = [IO.File]::ReadAllBytes($path)
-                $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($pendingContents[$path]), $utf8)
-                try {
-                    while ($null -ne ($row = $reader.ReadLine())) {
-                        if ($row.Length -gt 0 -and $seen.Add($row)) { $newRows.Add($row) }
+            # Windows PowerShell 5.1's ConvertFrom-Json accepts some malformed JSON.
+            $jsonValue = [Windows.Data.Json.JsonValue,Windows.Data.Json,ContentType=WindowsRuntime]
+            $quarantinePath = Join-Path $local "quarantine-$stamp.jsonl"
+            $quarantine = $null
+            $quarantined = 0
+            try {
+                foreach ($path in $pendingLogs) {
+                    $bytes = $pendingContents[$path] = [IO.File]::ReadAllBytes($path)
+                    for ($start = 0; $start -lt $bytes.Length; $start = $end + 1) {
+                        $end = [Array]::IndexOf($bytes, [byte]10, $start)
+                        if ($end -lt 0) { $end = $bytes.Length }
+                        $length = $end - $start
+                        try { $row = $utf8.GetString($bytes, $start, $length) }
+                        catch [Text.DecoderFallbackException] { $row = $null }
+
+                        if ($start -eq 0 -and $row -and $row[0] -eq [char]0xFEFF) {
+                            $row = $row.Substring(1)
+                        }
+                        $parsed = $null
+                        if ($row -and $jsonValue::TryParse($row, [ref]$parsed)) {
+                            if ($row.EndsWith("`r")) { $row = $row.Substring(0, $row.Length - 1) }
+                            if ($seen.Add($row)) { $newRows.Add($row) }
+                        } else {
+                            if ($null -eq $quarantine) {
+                                $quarantine = [IO.File]::Open($quarantinePath, [IO.FileMode]::CreateNew)
+                            }
+                            $quarantine.Write($bytes, $start, $length)
+                            $quarantine.WriteByte(10)
+                            $quarantined++
+                        }
                     }
-                } finally { $reader.Dispose() }
+                }
+                if ($quarantine) { $quarantine.Flush($true) }
+            } finally {
+                if ($quarantine) { $quarantine.Dispose() }
+            }
+            if ($quarantined -gt 0) {
+                Write-RunLog "quarantined $quarantined invalid pending JSONL line(s) at $quarantinePath"
             }
 
             if ($newRows.Count -gt 0) {

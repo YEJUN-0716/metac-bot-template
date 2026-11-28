@@ -89,6 +89,8 @@ Remember that you can edit a bot non locally by clicking on a file in Github, an
 ## Run/Edit the bot locally
 Local development is optional — most new users can run the bot entirely from GitHub Actions (see [Quick start](#quick-start--fork-and-use-github-actions)). Set up locally only if you want faster iteration on your prompts/code.
 
+The Windows scheduled task must leave `METAC_BOT_COMMAND` unset because it is a test-only hook.
+
 ### 1. Clone the repository
 ```bash
 git clone https://github.com/Metaculus/metac-bot-template.git
