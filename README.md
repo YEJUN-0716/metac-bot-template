@@ -14,14 +14,14 @@ Join the conversation about bot creation, get support, and follow updates on the
 
 ## Budget mode (this fork)
 Set up to last the rest of the fall 2026 season on a **$5 OpenRouter balance**.
-- **Model:** `openrouter/openai/gpt-6-luna` for forecasting, summarizing and parsing ($0.10 / 1M input, $0.50 / 1M output, [OpenRouter models API](https://openrouter.ai/api/v1/models), checked 2026-10-21).
+- **Model:** `openrouter/openai/gpt-6-luna` for forecasting and parsing ($0.10 / 1M input, $0.50 / 1M output, [OpenRouter models API](https://openrouter.ai/api/v1/models), checked 2026-10-21). Research summaries are disabled.
 - **Research:** AskNews (free for registered bots) when `ASKNEWS_CLIENT_ID` + `ASKNEWS_SECRET` are set; otherwise no research. No paid search is ever used.
 - **Predictions per question:** 3 (template default 5); the median of the 3 is submitted.
-- **What runs:** MiniBench only, every 20 min (`main.py --mode minibench`). The Metaculus Cup schedule is removed.
+- **What runs:** MiniBench every 20 minutes via the local scheduled task (`scripts/run_local.ps1`). The GitHub Actions MiniBench workflow is manual only.
 - **Cap:** each run stops calling the LLM after `MAX_COST_PER_RUN_USD` (default $0.5). Unforecast questions are retried next run.
 - **Rate limit:** at most `MAX_REQUESTS_PER_MINUTE` (default 15) LLM requests per minute across the whole run, because new OpenRouter accounts get 20/min per model. Failed calls (e.g. 429) are retried up to 5 times with 5–60 s backoff.
 
-- **Shadow forecasts:** every MiniBench question is also forecast by a second, never-submitted "shadow" arm in the same run (`SHADOW_RESEARCH` in the workflow; default `same` = identical settings, an A/A noise check; set it to `none` once AskNews keys exist). The per-run cap and rate limit cover both arms. One JSON line per question (ids, type, options/bounds, each arm's config, final forecast — probability, option probabilities or the 201-point CDF — the 3 individual forecasts, cost) is appended to `logs/forecasts.jsonl` on the `forecast-log` branch. After resolution, the two arms' log-score difference on the same question equals their peer-score difference, so no other bots' data is needed.
+- **Shadow forecasts:** the workflow's `SHADOW_RESEARCH=prompt_v2` runs a second, never-submitted forecast with a criteria-focused prompt and the main arm's exact research (zero extra AskNews calls). This pauses the `none`-versus-AskNews comparison. The per-run cap and rate limit cover both arms. Each question's JSON log row keeps both arms' configs, final and individual forecasts, and costs. Binary rows can also include `variants` and `variants_shadow` with logit-mean, extremized, and clamped probabilities calculated from existing forecasts. The workflow archives these rows in `logs/forecasts.jsonl` on the `forecast-log` branch.
 
 Estimate (rough, not measured): ~$0.005 per prediction (≈6k input + 3.5k output tokens for the forecast, plus 2 parsing calls), so ~$0.015 per question.
 
@@ -42,7 +42,7 @@ If you run into trouble, reach out to `ben [at] metaculus [.com]`
 
 
 ## Quick start -> Fork and use Github Actions
-The easiest way to use this repo is to fork it, paste in two API keys, and click "Run workflow". After that, the bot will keep forecasting on new questions automatically every 20 minutes — no local setup needed.
+To run the bot manually on GitHub Actions, fork this repo, add two API keys, and click "Run workflow".
 
 1) **Fork the repository**: go to the [repository](https://github.com/Metaculus/metac-bot-template) and click **Fork** in the top right.
 2) **Add your two API keys as repository secrets**: in your fork, go to `Settings → Secrets and variables → Actions → New repository secret`. Add these two (names must match exactly, all caps):
@@ -50,9 +50,9 @@ The easiest way to use this repo is to fork it, paste in two API keys, and click
    - **`OPENROUTER_API_KEY`** — get free credits via [this form](https://forms.gle/aQdYMq9Pisrf1v7d8), or make your own key on [OpenRouter](https://openrouter.ai/). You can also use `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `PERPLEXITY_API_KEY`, `ASKNEWS_SECRET`, etc. — these all work out of the box if you set them.
 3) **Enable Actions**: click the `Actions` tab, then click `I understand my workflows, go ahead and enable them`.
 4) **Run the test workflow to confirm everything works**: go to `Actions → Test Bot → Run workflow → Run workflow` (green button). This forecasts on whatever's currently open in the [bot-testing-area tournament](https://www.metaculus.com/tournament/bot-testing-area/) so you can verify your setup posts forecasts to Metaculus end-to-end. Once the run finishes (~3–5 min), [switch to your bot account](#seeing-your-bots-forecasts) on Metaculus to check that the forecasts landed. They won't show up on your human account.
-5) **You're done! (and participation form)**: The `Forecast on new AI tournament questions` workflow is already enabled and will run every 20 minutes, picking up any new tournament questions and skipping ones it has already forecast on. Before you start submitting forecasts, all participants are required to fill out the first section of our [participation](https://forms.gle/aQdYMq9Pisrf1v7d8) form. There are only 3 required questions, so it should be pretty quick. This form is used to help us learn about the demographics and motivations of our community in FutureEval, amplify individual projects/research, and also to collect applications for LLM credits.
+5) **Complete the participation form**: Before you start submitting forecasts, all participants are required to fill out the first section of our [participation](https://forms.gle/aQdYMq9Pisrf1v7d8) form. There are only 3 required questions, so it should be pretty quick. This form is used to help us learn about the demographics and motivations of our community in FutureEval, amplify individual projects/research, and also to collect applications for LLM credits.
 
-To pause your bot, go to `Actions → Forecast on new AI tournament questions → ... (top right) → Disable workflow`.
+To pause scheduled forecasts, disable the local Windows Task Scheduler task.
 
 ### Seeing your bot's forecasts
 Your bot's forecasts belong to the bot account, so they won't show up under your own predictions. To see them:
@@ -78,7 +78,7 @@ Instructions for getting your METACULUS_TOKEN, OPENROUTER_API_KEY, or optional s
 ## Changing the Github automation
 To run a different script under the same workflows, edit the `poetry run python main.py` line in the appropriate file under `.github/workflows/` and replace `main.py` with your script. The workflows that exist:
 - `test_bot.yaml` — manual-trigger smoke test against the bot-testing-area tournament.
-- `run_bot_on_tournament.yaml` — every 20 min on the live AIB tournament + MiniBench.
+- `run_bot_on_tournament.yaml` — manual MiniBench forecast.
 - `run_bot_on_metaculus_cup.yaml` — every 2 days on the Metaculus Cup.
 
 **To run `main_with_no_framework.py` via GitHub Actions instead of `main.py`:** open the workflow file you want and change `poetry run python main.py` to `poetry run python main_with_no_framework.py`. That's the only change required.
@@ -88,6 +88,8 @@ Remember that you can edit a bot non locally by clicking on a file in Github, an
 
 ## Run/Edit the bot locally
 Local development is optional — most new users can run the bot entirely from GitHub Actions (see [Quick start](#quick-start--fork-and-use-github-actions)). Set up locally only if you want faster iteration on your prompts/code.
+
+The Windows scheduled task must leave `METAC_BOT_COMMAND` unset because it is a test-only hook.
 
 ### 1. Clone the repository
 ```bash
