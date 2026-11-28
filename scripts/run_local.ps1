@@ -28,6 +28,24 @@ function Invoke-LoggedGit {
     if ($code -ne 0) { throw "git $($args -join ' ') failed (exit $code)" }
 }
 
+function Get-GitOutput {
+    $ErrorActionPreference = "Continue"
+    $encoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = $utf8
+        $global:LASTEXITCODE = 1
+        $output = & $gitExecutable @args 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                $_ | Out-File -LiteralPath $runLog -Append -Encoding utf8 -ErrorAction Stop
+            } else { $_ }
+        }
+        if ($LASTEXITCODE -ne 0) { throw "git $($args -join ' ') failed (exit $LASTEXITCODE)" }
+        return $output
+    } finally {
+        [Console]::OutputEncoding = $encoding
+    }
+}
+
 # 앞 실행이 아직 돌고 있으면 건너뛴다 (Actions 의 concurrency 와 같은 역할).
 $mutex = New-Object System.Threading.Mutex($false, "Global\metac-bot-minibench")
 $acquired = $false
@@ -59,46 +77,123 @@ try {
     $env:FORECAST_LOG_PATH = $fcLog
     $env:PYTHONIOENCODING = "utf-8"
 
-    if ($env:METAC_BOT_COMMAND) {
-        Write-RunLog "start METAC_BOT_COMMAND"
-        $botExit = Invoke-LoggedNative powershell.exe @("-NoProfile", "-File", $env:METAC_BOT_COMMAND)
-    } else {
-        Write-RunLog "start main.py --mode minibench"
-        $botExit = Invoke-LoggedNative (Join-Path $repo ".venv\Scripts\python.exe") @("main.py", "--mode", "minibench")
+    try {
+        if ($env:METAC_BOT_COMMAND) {
+            Write-RunLog "start METAC_BOT_COMMAND"
+            $botExit = Invoke-LoggedNative powershell.exe @("-NoProfile", "-File", $env:METAC_BOT_COMMAND)
+        } else {
+            Write-RunLog "start main.py --mode minibench"
+            $botExit = Invoke-LoggedNative (Join-Path $repo ".venv\Scripts\python.exe") @("main.py", "--mode", "minibench")
+        }
+    } finally {
+        if ((Test-Path -LiteralPath $fcLog) -and (Get-Item -LiteralPath $fcLog).Length -gt 0) {
+            Move-Item -LiteralPath $fcLog -Destination (Join-Path $local "unpushed-$stamp.jsonl")
+        }
     }
     Write-RunLog "bot exit $botExit"
 
     # 예측 기록을 forecast-log 브랜치에 붙인다 (Actions 마지막 단계와 같은 일).
-    if ((Test-Path -LiteralPath $fcLog) -and (Get-Item -LiteralPath $fcLog).Length -gt 0) {
-        # Keep a durable copy before touching Git, even if the process is interrupted.
-        $pendingLog = Join-Path $local "unpushed-$stamp.jsonl"
-        Move-Item -LiteralPath $fcLog -Destination $pendingLog
+    [string[]]$pendingLogs = @(Get-ChildItem -LiteralPath $local -Filter "unpushed-*.jsonl" -File -Force |
+        ForEach-Object FullName)
+    if ($pendingLogs.Count -gt 0) {
+        [Array]::Sort($pendingLogs, [StringComparer]::Ordinal)
         try {
-            $wt = Join-Path (Split-Path -Parent $repo) "metac-bot-log"
-            Invoke-LoggedGit fetch origin refs/heads/forecast-log:refs/remotes/origin/forecast-log
-            if (-not (Test-Path -LiteralPath $wt)) {
+            $utf8 = [Text.UTF8Encoding]::new($false, $true)
+            $wt = [IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $repo) "metac-bot-log"))
+            $exists = Test-Path -LiteralPath $wt
+            if ($exists) {
+                $item = Get-Item -LiteralPath $wt -Force
+                if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw "unsafe forecast-log worktree path: $wt"
+                }
+                $top = Get-GitOutput -C $wt rev-parse --show-toplevel
+                $common = Get-GitOutput rev-parse --path-format=absolute --git-common-dir
+                $wtCommon = Get-GitOutput -C $wt rev-parse --path-format=absolute --git-common-dir
+                $branch = Get-GitOutput -C $wt symbolic-ref HEAD
+                $registered = Get-GitOutput worktree list --porcelain
+                if ([IO.Path]::GetFullPath($top) -ne $wt -or
+                    [IO.Path]::GetFullPath($wtCommon) -ne [IO.Path]::GetFullPath($common) -or
+                    $branch -cne "refs/heads/forecast-log" -or
+                    $registered -notcontains ("worktree " + $wt.Replace('\', '/'))) {
+                    throw "not this repo's dedicated forecast-log worktree: $wt"
+                }
+            }
+
+            Invoke-LoggedGit fetch origin +refs/heads/forecast-log:refs/remotes/origin/forecast-log
+            if ($exists) {
+                Invoke-LoggedGit -C $wt reset --hard
+                Invoke-LoggedGit -C $wt clean -fd
+                Invoke-LoggedGit -C $wt checkout -B forecast-log origin/forecast-log
+            } else {
                 Invoke-LoggedGit worktree add -B forecast-log $wt origin/forecast-log
             }
-            Invoke-LoggedGit -C $wt checkout -B forecast-log origin/forecast-log
 
-            # Refuse to append over staged or unstaged rows from a previous failure.
             $archive = "logs/forecasts.jsonl"
             $archivePath = Join-Path $wt $archive
-            Invoke-LoggedGit -C $wt diff --quiet HEAD -- $archive
-            if (Test-Path -LiteralPath $archivePath) {
-                Invoke-LoggedGit -C $wt ls-files --error-unmatch -- $archive
+            $archiveDir = Split-Path -Parent $archivePath
+            $entry = Get-GitOutput -C $wt ls-tree origin/forecast-log -- $archive
+            foreach ($path in @($archiveDir, $archivePath)) {
+                if ((Test-Path -LiteralPath $path) -and
+                    ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw "unsafe forecast-log archive path: $path"
+                }
             }
-            New-Item -ItemType Directory -Force (Split-Path -Parent $archivePath) | Out-Null
-            $rows = Get-Content -LiteralPath $pendingLog -Raw -Encoding utf8
-            [IO.File]::AppendAllText($archivePath, $rows, [Text.UTF8Encoding]::new($false))
-            Invoke-LoggedGit -C $wt add -- $archive
-            Invoke-LoggedGit -C $wt -c 'user.name=github-actions[bot]' -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' commit -m "Forecast log: local run $stamp" --only -- $archive
-            Invoke-LoggedGit -C $wt push origin forecast-log
+
+            $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            if ($entry) {
+                if ($entry -notmatch '^100(644|755) blob ') { throw "not a regular forecast-log archive: $archive" }
+                foreach ($row in (Get-GitOutput -C $wt cat-file blob "origin/forecast-log:$archive")) {
+                    [void]$seen.Add($row)
+                }
+            } elseif (Test-Path -LiteralPath $archivePath) {
+                throw "forecast-log archive is present only in the worktree: $archivePath"
+            }
+
+            $newRows = [Collections.Generic.List[string]]::new()
+            $pendingContents = @{}
+            foreach ($path in $pendingLogs) {
+                $pendingContents[$path] = [IO.File]::ReadAllBytes($path)
+                $reader = [IO.StreamReader]::new([IO.MemoryStream]::new($pendingContents[$path]), $utf8)
+                try {
+                    while ($null -ne ($row = $reader.ReadLine())) {
+                        if ($row.Length -gt 0 -and $seen.Add($row)) { $newRows.Add($row) }
+                    }
+                } finally { $reader.Dispose() }
+            }
+
+            if ($newRows.Count -gt 0) {
+                New-Item -ItemType Directory -Force $archiveDir | Out-Null
+                $prefix = ""
+                if ($entry) {
+                    $existing = [IO.File]::OpenRead($archivePath)
+                    try {
+                        if ($existing.Length -gt 0) {
+                            [void]$existing.Seek(-1, [IO.SeekOrigin]::End)
+                            if ($existing.ReadByte() -ne 10) { $prefix = "`n" }
+                        }
+                    } finally { $existing.Dispose() }
+                }
+                [IO.File]::AppendAllText($archivePath, $prefix + ($newRows -join "`n") + "`n", $utf8)
+                Invoke-LoggedGit -C $wt add -- $archive
+                Invoke-LoggedGit -C $wt -c 'user.name=github-actions[bot]' -c 'user.email=41898282+github-actions[bot]@users.noreply.github.com' commit -m "Forecast log: local run $stamp" --only -- $archive
+                Invoke-LoggedGit -C $wt push origin forecast-log
+            } else { Write-RunLog "no new forecast rows after deduplication" }
+
+            # Restore earlier deletions if cleanup fails after the rows are confirmed.
+            $removed = [Collections.Generic.List[string]]::new()
+            try {
+                foreach ($path in $pendingLogs) {
+                    Remove-Item -LiteralPath $path -Force
+                    $removed.Add($path)
+                }
+            } catch {
+                foreach ($path in $removed) { [IO.File]::WriteAllBytes($path, $pendingContents[$path]) }
+                throw
+            }
         } catch {
-            Write-RunLog "forecast-log failed: $_. Rows retained at $pendingLog"
+            Write-RunLog "forecast-log failed: $_. Pending directory: $local"
             exit 1
         }
-        Remove-Item -LiteralPath $pendingLog
     } else { Write-RunLog "no new forecast rows" }
 
     # 실행 기록은 최근 300개만 남긴다.
