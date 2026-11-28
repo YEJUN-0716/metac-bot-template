@@ -1,7 +1,9 @@
 import argparse
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone
+from functools import cached_property
 from typing import Literal
 
 import dotenv
@@ -139,15 +141,24 @@ def budget_llms(research: str = "auto") -> dict[str, str | GeneralLlm]:
 # SHADOW_RESEARCH picks the shadow arm's research:
 #   "same"  -> identical to the main arm (A/A, measures noise and correlation). Default.
 #   "none"  -> no research. Use this once AskNews keys exist (main = AskNews, shadow = none).
+#   "prompt_v2" -> share main research and test prompt v2, pausing the "none" AskNews comparison.
 #   "asknews" -> AskNews. "off" -> no shadow arm.
 SHADOW_RESEARCH = os.getenv("SHADOW_RESEARCH", "same")
 FORECAST_LOG_PATH = os.getenv("FORECAST_LOG_PATH", "forecast_log.jsonl")
 PREDICTIONS_PER_QUESTION = 3  # template default 5; 3 keeps a median at ~60% of the cost
 
 
-def arm_config_name(llms: dict[str, str | GeneralLlm], predictions: int) -> str:
+def arm_config_name(
+    llms: dict[str, str | GeneralLlm],
+    predictions: int,
+    *,
+    shared_research: bool = False,
+    prompt_version: Literal["v1", "v2"] = "v1",
+) -> str:
     model = GeneralLlm.to_model_name(llms["default"]).removeprefix("openrouter/")
-    return f"{model}|{predictions}x|research={GeneralLlm.to_model_name(llms['researcher'])}"
+    research = "shared" if shared_research else GeneralLlm.to_model_name(llms["researcher"])
+    prompt = f"|prompt={prompt_version}" if prompt_version != "v1" else ""
+    return f"{model}|{predictions}x|research={research}{prompt}"
 
 
 def prediction_to_json(prediction: object, question: MetaculusQuestion) -> object:
@@ -188,8 +199,8 @@ def forecast_log_row(question: MetaculusQuestion, arms: list[dict]) -> dict:
         )
         if hasattr(question, k)
     }
-    return {
-        "schema": 1,
+    row = {
+        "schema": 2,
         "time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "run_id": os.getenv("GITHUB_RUN_ID"),
         "post_id": question.id_of_post,
@@ -200,6 +211,26 @@ def forecast_log_row(question: MetaculusQuestion, arms: list[dict]) -> dict:
         "bounds": json.loads(json.dumps(bounds, default=str)),
         "arms": arms,
     }
+    if isinstance(question, BinaryQuestion):
+        variant_keys = {"main": "variants", "shadow": "variants_shadow"}
+        for arm in arms:
+            try:
+                key = variant_keys[arm["role"]]
+                if not arm["ok"] or not arm["individual"]:
+                    continue
+                clipped = [min(0.99, max(0.01, p)) for p in arm["individual"]]
+                mean_logit = math.fsum(math.log(p / (1 - p)) for p in clipped) / len(clipped)
+                variants = {
+                    "logit_mean": 1 / (1 + math.exp(-mean_logit)),
+                    "extremized_sqrt3": 1 / (1 + math.exp(-math.sqrt(3) * mean_logit)),
+                }
+                final = arm.get("final")
+                if type(final) in (int, float) and math.isfinite(final):
+                    variants["clamp_03_97"] = min(0.97, max(0.03, final))
+                row[key] = variants
+            except Exception as e:  # A variant failure must not prevent writing the row.
+                logger.warning("Could not compute binary variants for %s: %s", question.page_url, e)
+    return row
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -286,7 +317,18 @@ class FallTemplateBot2026(ForecastBot):
     # Shadow forecasting (set in __main__). A bot with a shadow_bot forecasts each
     # question with both, concurrently, and appends one row per question to the log.
     shadow_bot: "FallTemplateBot2026 | None" = None
+    research_source: "FallTemplateBot2026 | None" = None
+    prompt_version: Literal["v1", "v2"] = "v1"
     arm_config: str = ""
+
+    @cached_property
+    def _shared_research(self) -> dict[int, asyncio.Future[str]]:
+        return {}
+
+    def _shared_research_future(self, question_id: int) -> asyncio.Future[str]:
+        if question_id not in self._shared_research:
+            self._shared_research[question_id] = asyncio.get_running_loop().create_future()
+        return self._shared_research[question_id]
 
     async def _aggregate_predictions(self, predictions, question):
         # Keep the individual predictions so the log can store them too.
@@ -314,11 +356,32 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_individual_question(self, question: MetaculusQuestion):
         if self.shadow_bot is None:
             return await super()._run_individual_question(question)
-        main_result, shadow_result = await asyncio.gather(
-            super()._run_individual_question(question),
-            self.shadow_bot._run_individual_question(question),
-            return_exceptions=True,
+        question_id = question.id_of_question
+        shared_research = (
+            self._shared_research_future(question_id)
+            if self.shadow_bot.research_source is self
+            else None
         )
+        run_main_question = super()._run_individual_question
+
+        async def run_main():
+            try:
+                return await run_main_question(question)
+            finally:
+                if shared_research is not None and not shared_research.done():
+                    shared_research.set_exception(RuntimeError("main research unavailable"))
+
+        try:
+            main_result, shadow_result = await asyncio.gather(
+                run_main(),
+                self.shadow_bot._run_individual_question(question),
+                return_exceptions=True,
+            )
+        finally:
+            if shared_research is not None:
+                if shared_research.done() and not shared_research.cancelled():
+                    shared_research.exception()
+                self._shared_research.pop(question_id)
         try:
             row = forecast_log_row(
                 question,
@@ -338,6 +401,26 @@ class FallTemplateBot2026(ForecastBot):
     ##################################### RESEARCH #####################################
 
     async def run_research(self, question: MetaculusQuestion) -> str:
+        question_id = question.id_of_question
+        if self.research_source is not None:
+            # The main and shadow share a semaphore. Wait outside it.
+            return await asyncio.shield(
+                self.research_source._shared_research_future(question_id)
+            )
+
+        shared_research = self._shared_research.get(question_id)
+        try:
+            research = await self._fetch_research(question)
+        except Exception as e:
+            if shared_research is not None and not shared_research.done():
+                # Leave the main exception's traceback with the main arm.
+                shared_research.set_exception(RuntimeError(f"{type(e).__name__}: {e}"))
+            raise
+        if shared_research is not None and not shared_research.done():
+            shared_research.set_result(research)
+        return research
+
+    async def _fetch_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
             research = ""
             researcher = self.get_llm("researcher")
@@ -408,6 +491,16 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_binary(
         self, question: BinaryQuestion, research: str
     ) -> ReasonedPrediction[float]:
+        rationale = (
+            "You write your rationale remembering that good forecasters put extra weight "
+            "on the status quo outcome since the world changes slowly most of the time."
+        )
+        if self.prompt_version == "v2":
+            # Replace the v1 status-quo weighting sentence with the criteria and No deadline.
+            rationale = (
+                "You write your rationale by applying the question's resolution criteria exactly as written. "
+                "If the criteria are not met by the resolution date, the question resolves No — take that into account."
+            )
         prompt = clean_indents(
             f"""
             You are a professional forecaster interviewing for a job.
@@ -436,7 +529,7 @@ class FallTemplateBot2026(ForecastBot):
             (c) A brief description of a scenario that results in a No outcome.
             (d) A brief description of a scenario that results in a Yes outcome.
 
-            You write your rationale remembering that good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time.
+            {rationale}
             {self._get_conditional_disclaimer_if_necessary(question)}
 
             The last thing you write is your final answer as: "Probability: ZZ%", 0-100
@@ -477,6 +570,17 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_multiple_choice(
         self, question: MultipleChoiceQuestion, research: str
     ) -> ReasonedPrediction[PredictedOptionList]:
+        rationale = (
+            "You write your rationale remembering that (1) good forecasters put extra weight on "
+            "the status quo outcome since the world changes slowly most of the time, and (2) good "
+            "forecasters leave some moderate probability on most options to account for unexpected outcomes."
+        )
+        if self.prompt_version == "v2":
+            # Replace the v1 status-quo weighting and moderate-probability sentence with criteria-based selection.
+            rationale = (
+                "You write your rationale by applying the question's resolution criteria exactly as written. "
+                "The option that resolves is the one the criteria select at resolution time."
+            )
         prompt = clean_indents(
             f"""
             You are a professional forecaster interviewing for a job.
@@ -507,7 +611,7 @@ class FallTemplateBot2026(ForecastBot):
             (c) A description of a scenario that results in an unexpected outcome.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You write your rationale remembering that (1) good forecasters put extra weight on the status quo outcome since the world changes slowly most of the time, and (2) good forecasters leave some moderate probability on most options to account for unexpected outcomes.
+            {rationale}
 
             The last thing you write is your final probabilities for the N options in this order {question.options} as:
             Option_A: Probability_A
@@ -555,6 +659,12 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_numeric(
         self, question: NumericQuestion, research: str
     ) -> ReasonedPrediction[NumericDistribution]:
+        # v2 adds one resolution-criteria sentence after the unchanged v1 90/10 guidance.
+        criteria_instruction = (
+            "\nApply the question's resolution criteria exactly as written."
+            if self.prompt_version == "v2"
+            else ""
+        )
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
@@ -597,7 +707,7 @@ class FallTemplateBot2026(ForecastBot):
             (f) A brief description of an unexpected scenario that results in a high outcome.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
+            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.{criteria_instruction}
 
             The last thing you write is your final answer as:
             "
@@ -652,6 +762,12 @@ class FallTemplateBot2026(ForecastBot):
     async def _run_forecast_on_date(
         self, question: DateQuestion, research: str
     ) -> ReasonedPrediction[NumericDistribution]:
+        # v2 adds one resolution-criteria sentence after the unchanged v1 90/10 guidance.
+        criteria_instruction = (
+            "\nApply the question's resolution criteria exactly as written."
+            if self.prompt_version == "v2"
+            else ""
+        )
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
         )
@@ -693,7 +809,7 @@ class FallTemplateBot2026(ForecastBot):
             (f) A brief description of an unexpected scenario that results in a high outcome.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.
+            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.{criteria_instruction}
 
             The last thing you write is your final answer as:
             "
@@ -926,7 +1042,12 @@ if __name__ == "__main__":
 
     # Configure the bot. Models and research are pinned in budget_llms() above
     # so the $5 OpenRouter balance lasts the season (see README "Budget mode").
-    def make_bot(research: str, publish: bool) -> FallTemplateBot2026:
+    def make_bot(
+        research: str,
+        publish: bool,
+        *,
+        research_source: FallTemplateBot2026 | None = None,
+    ) -> FallTemplateBot2026:
         llms = budget_llms(research)
         bot = FallTemplateBot2026(
             research_reports_per_question=1,
@@ -938,15 +1059,28 @@ if __name__ == "__main__":
             extra_metadata_in_explanation=True,
             llms=llms,
         )
-        bot.arm_config = arm_config_name(llms, PREDICTIONS_PER_QUESTION)
+        bot.research_source = research_source
+        if research_source is not None:
+            bot.prompt_version = "v2"
+        bot.arm_config = arm_config_name(
+            llms,
+            PREDICTIONS_PER_QUESTION,
+            shared_research=research_source is not None,
+            prompt_version=bot.prompt_version,
+        )
         return bot
 
     template_bot = make_bot("auto", publish_to_metaculus)
     # Shadow arm only on scored questions (not test/cup runs). Never published.
     if run_mode in ("minibench", "tournament") and SHADOW_RESEARCH != "off":
-        template_bot.shadow_bot = make_bot(
-            "auto" if SHADOW_RESEARCH == "same" else SHADOW_RESEARCH, publish=False
-        )
+        if SHADOW_RESEARCH == "prompt_v2":
+            template_bot.shadow_bot = make_bot(
+                "auto", publish=False, research_source=template_bot
+            )
+        else:
+            template_bot.shadow_bot = make_bot(
+                "auto" if SHADOW_RESEARCH == "same" else SHADOW_RESEARCH, publish=False
+            )
         print(f"Shadow arm: {template_bot.shadow_bot.arm_config} (main: {template_bot.arm_config})")
 
     # Per-mode tournament URL shown in the summary banner footer. These
