@@ -915,6 +915,8 @@ class FallTemplateBot2026(ForecastBot):
             else clean_indents(
                 """
                 Calibration rules:
+                - First list the past values of this exact quantity that appear in the research, market data or resolution source pages above, each with its date (the latest value, the previous release, the same period last year). Say plainly if you found none.
+                - From that list, estimate how much the quantity typically changes over a horizon like the time left, and center your median on the latest value plus that typical change. Only move away from it for a specific, stated reason.
                 - Anchor on the current value (the latest data point, or market data above if given) and the time left; most quantities move little over days or weeks.
                 - Write your median first, then choose percentiles 10 and 90 so the true value falls outside them only about 1 time in 5.
                 - Too-wide distributions are scored as badly as too-narrow ones. Do not spread probability evenly over the whole allowed range.
