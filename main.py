@@ -268,7 +268,7 @@ def arm_config_name(
         model = "+".join(names)
     research = "shared" if shared_research else GeneralLlm.to_model_name(llms["researcher"])
     if market:
-        research += "+market+pm"
+        research += "+market+pm+criteria"
     prompt = f"|prompt={prompt_version}" if prompt_version != "v1" else ""
     extra = f"|narrow={MAX_SPAN_RATIO:g}" if narrow else ""
     if rotation is not None and STRONG_WEIGHT > 1:
@@ -445,6 +445,7 @@ class FallTemplateBot2026(ForecastBot):
     narrow_numeric: bool = False
     market_data: bool = False
     prediction_markets: bool = False
+    criteria_search: bool = False
 
     def _timing_assumption(self) -> str:
         """v3: guard against the costly misreadings seen in our log and other bots'
@@ -655,6 +656,10 @@ class FallTemplateBot2026(ForecastBot):
             researcher = self.get_llm("researcher")
 
             prompt = self._get_research_prompt(question, researcher)
+            if self.criteria_search and researcher == "asknews/news-summaries":
+                prompt = upgrades.criteria_query(
+                    question.question_text, question.resolution_criteria, question.fine_print
+                )
 
             if isinstance(researcher, GeneralLlm):
                 research = await researcher.invoke(prompt)
@@ -1331,6 +1336,7 @@ def make_bot(
         bot.narrow_numeric = True
         bot.market_data = True
         bot.prediction_markets = True
+        bot.criteria_search = True
         if STRONG_PREDICTIONS:
             cheap = llms["default"]
             rest = [cheap] * (PREDICTIONS_PER_QUESTION - STRONG_PREDICTIONS)

@@ -446,8 +446,30 @@ def test_free_model_takes_one_cheap_slot_only_with_a_key() -> None:
             os.environ["GEMINI_API_KEY"] = old
 
 
+def test_criteria_query_adds_names_and_dates_not_in_title() -> None:
+    q = upgrades.criteria_query(
+        "How many UN member states will vote in favour of the resolution on the US embargo against Cuba?",
+        "Resolves per the UN General Assembly press release for the vote expected on 29 October 2026.",
+        "If no vote occurs before December 31, 2026, resolves annulled.",
+    )
+    assert q.endswith("(29 October 2026; UN General Assembly; December 31, 2026)"), q
+    assert upgrades.criteria_query("Will it rain?", None, None) == "Will it rain?"
+    assert upgrades.criteria_query("Will it rain?", "Resolves Yes if it rains.", "") == "Will it rain?"
+    many = ", ".join(f"Name{i} Corp" for i in range(20))
+    assert upgrades.criteria_query("T", many, None).count(";") == upgrades.MAX_CRITERIA_TERMS - 1
+
+
+def test_criteria_search_only_on_main_arm_and_only_for_asknews() -> None:
+    bot = main.make_bot("none", publish=False, upgraded=True)
+    assert bot.criteria_search and "+criteria" in bot.arm_config
+    shadow = main.make_bot("none", publish=False, research_source=bot)
+    assert not shadow.criteria_search
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_criteria_query_adds_names_and_dates_not_in_title()
+    test_criteria_search_only_on_main_arm_and_only_for_asknews()
     test_daily_quota_caps_resets_and_spaces()
     test_free_tier_llm_falls_back_to_luna()
     test_free_model_takes_one_cheap_slot_only_with_a_key()
