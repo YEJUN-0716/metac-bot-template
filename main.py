@@ -203,7 +203,7 @@ def arm_config_name(
         model = "+".join(names)
     research = "shared" if shared_research else GeneralLlm.to_model_name(llms["researcher"])
     if market:
-        research += "+market"
+        research += "+market+pm"
     prompt = f"|prompt={prompt_version}" if prompt_version != "v1" else ""
     extra = f"|narrow={MAX_SPAN_RATIO:g}" if narrow else ""
     return f"{model}|{predictions}x|research={research}{prompt}{extra}"
@@ -377,6 +377,38 @@ class FallTemplateBot2026(ForecastBot):
     forecast_rotation: "upgrades.ModelRotation | None" = None
     narrow_numeric: bool = False
     market_data: bool = False
+    prediction_markets: bool = False
+
+    def _timing_assumption(self) -> str:
+        """v3: guard against the costly misreadings seen in our log and other bots'
+        (an event treated as already settled, or 'before <date>' read backwards)."""
+        if self.prompt_version != "v3":
+            return ""
+        return clean_indents(
+            """
+            Interpretation rules:
+            - Assume the outcome has NOT yet been determined as of today unless the research shows the resolution source has already published it.
+            - "Before <date>" or "by <date>" means the window from today until that date; it does not include events that happened earlier unless the criteria say so.
+            - Give each option the probability that the resolution criteria, read literally, select it. Do not leave the most likely option below 0.5 when the research makes it clearly likely.
+            """
+        )
+
+    def _numeric_answer_format(self) -> str:
+        lines = [
+            "Percentile 10: XX (lowest number value)",
+            "Percentile 20: XX",
+            "Percentile 40: XX",
+            "Percentile 60: XX",
+            "Percentile 80: XX",
+            "Percentile 90: XX (highest number value)",
+        ]
+        if self.prompt_version == "v3":
+            lines = (
+                ["Percentile 2.5: XX (lowest number value)", lines[0].replace(" (lowest number value)", "")]
+                + lines[1:-1]
+                + [lines[-1].replace(" (highest number value)", ""), "Percentile 97.5: XX (highest number value)"]
+            )
+        return "\n".join(lines)
 
     def _forecast_llm(self, question: MetaculusQuestion) -> GeneralLlm:
         if self.forecast_rotation is None:
@@ -502,6 +534,10 @@ class FallTemplateBot2026(ForecastBot):
             block = await upgrades.market_data_block(
                 f"{question.question_text}\n{question.background_info or ''}"
             )
+            if block:
+                research = f"{research}\n\n{block}" if research else block
+        if self.prediction_markets:
+            block = await upgrades.prediction_market_block(question.question_text)
             if block:
                 research = f"{research}\n\n{block}" if research else block
         return research
@@ -698,6 +734,7 @@ class FallTemplateBot2026(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
             {rationale}
+            {self._timing_assumption()}
 
             The last thing you write is your final probabilities for the N options in this order {question.options} as:
             Option_A: Probability_A
@@ -762,6 +799,7 @@ class FallTemplateBot2026(ForecastBot):
                 - Anchor on the current value (the latest data point, or market data above if given) and the time left; most quantities move little over days or weeks.
                 - Write your median first, then choose percentiles 10 and 90 so the true value falls outside them only about 1 time in 5.
                 - Too-wide distributions are scored as badly as too-narrow ones. Do not spread probability evenly over the whole allowed range.
+                - Also give percentiles 2.5 and 97.5 for genuine tail risks, beyond your 10 and 90.
                 Apply the question's resolution criteria exactly as written.
                 """
             )
@@ -810,14 +848,10 @@ class FallTemplateBot2026(ForecastBot):
             {self._get_conditional_disclaimer_if_necessary(question)}
             {width_instruction}{criteria_instruction}
 
+            {self._timing_assumption()}
             The last thing you write is your final answer as:
             "
-            Percentile 10: XX (lowest number value)
-            Percentile 20: XX
-            Percentile 40: XX
-            Percentile 60: XX
-            Percentile 80: XX
-            Percentile 90: XX (highest number value)
+            {self._numeric_answer_format()}
             "
             """
         )
@@ -1189,6 +1223,7 @@ def make_bot(
         bot.prompt_version = "v3"
         bot.narrow_numeric = True
         bot.market_data = True
+        bot.prediction_markets = True
         if STRONG_PREDICTIONS:
             cheap = llms["default"]
             bot.forecast_rotation = upgrades.ModelRotation(

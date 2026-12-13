@@ -165,10 +165,12 @@ def test_make_bot_upgrades_main_arm_only() -> None:
     assert models.count(main.STRONG_MODEL) == main.STRONG_PREDICTIONS
     assert len(models) == main.PREDICTIONS_PER_QUESTION
     assert "openai/gpt-6.2-sol+openai/gpt-6-luna+openai/gpt-6-luna|3x" in bot.arm_config
-    assert "+market" in bot.arm_config and "narrow=0.5" in bot.arm_config
+    assert "+market+pm" in bot.arm_config and "narrow=0.5" in bot.arm_config
+    assert bot.prediction_markets
 
     shadow = main.make_bot("none", publish=False, research_source=bot)
     assert shadow.forecast_rotation is None and not shadow.market_data
+    assert not shadow.prediction_markets
     try:
         main.make_bot("none", publish=False, research_source=bot, upgraded=True)
     except ValueError:
@@ -187,7 +189,7 @@ def test_forecast_llm_one_strong_per_post_across_subquestions_and_reruns() -> No
     """PR #7 review: a conditional post (4 sub-questions x 3 predictions) called the
     strong model 4 times, and forecasting the same question twice called it twice."""
     bot = main.make_bot("none", publish=False, upgraded=True)
-    bot.market_data = False  # no network here
+    bot.market_data = bot.prediction_markets = False  # no network here
     subs = [SimpleNamespace(id_of_question=100 + i, id_of_post=7, page_url="x",
                             question_text="q", background_info="") for i in range(4)]
     models = [bot._forecast_llm(q).model for q in subs for _ in range(3)]
@@ -219,12 +221,19 @@ def test_market_data_reaches_main_but_not_shared_research() -> None:
         async def fake_block(text, fetch=None):
             return "## Market data\n- NVDA 191.5"
 
+        async def fake_pm(text, search=None):
+            return "## Prediction markets\n- 40%"
+
+        orig_pm = upgrades.prediction_market_block
         upgrades.market_data_block = fake_block
+        upgrades.prediction_market_block = fake_pm
         try:
             research = await bot.run_research(q)
         finally:
             upgrades.market_data_block = orig
+            upgrades.prediction_market_block = orig_pm
         assert research.startswith("news") and "NVDA 191.5" in research
+        assert "Prediction markets" in research
         assert shared.result() == "news"
 
     asyncio.run(run())
@@ -247,8 +256,70 @@ def test_tournament_failure_does_not_skip_the_next() -> None:
     assert isinstance(out[0], RuntimeError) and out[1] == "minibench report"
 
 
+MARKETS = [
+    {"question": "Will Donald Trump be impeached during his second term?", "probability": 0.67,
+     "outcomeType": "BINARY", "isResolved": False, "volume": 150000, "url": "u1"},
+    {"question": "Will Brazil's ferroniobium exports exceed 30 kt?", "probability": 0.98,
+     "outcomeType": "BINARY", "isResolved": False, "volume": 400, "url": "u2"},
+    {"question": "Donald Trump impeached before 2027?", "probability": 0.5,
+     "outcomeType": "BINARY", "isResolved": True, "url": "u3"},
+    {"question": "Who will impeach Donald Trump?", "probability": None,
+     "outcomeType": "MULTIPLE_CHOICE", "isResolved": False, "url": "u4"},
+]
+
+
+def test_relevant_markets_keep_only_open_binary_on_topic() -> None:
+    q = "Will Donald Trump be impeached before 2027?"
+    kept = upgrades.relevant_markets(q, MARKETS)
+    assert [m["url"] for m in kept] == ["u1"]
+    assert upgrades.relevant_markets("Will South Korea export more?", MARKETS) == []
+    from datetime import datetime, timezone
+
+    block = upgrades.format_prediction_markets(kept, datetime(2026, 12, 13, tzinfo=timezone.utc))
+    assert "Manifold" in block and "67%" in block and "volume 150,000" in block
+    assert upgrades.format_prediction_markets([], datetime.now(timezone.utc)) == ""
+
+
+def test_prediction_market_block_never_raises() -> None:
+    def broken(term):
+        raise OSError("offline")
+
+    q = "Will Donald Trump be impeached before 2027?"
+    assert asyncio.run(upgrades.prediction_market_block(q, search=broken)) == ""
+    assert asyncio.run(upgrades.prediction_market_block(q, search=lambda t: [{"bad": 1}])) == ""
+    got = asyncio.run(upgrades.prediction_market_block(q, search=lambda t: MARKETS))
+    assert "67%" in got
+
+
+def test_v3_numeric_asks_for_tails_and_the_sdk_accepts_them() -> None:
+    from forecasting_tools import NumericDistribution, NumericQuestion
+
+    bot = main.make_bot("none", publish=False, upgraded=True)
+    fmt = bot._numeric_answer_format()
+    assert fmt.splitlines()[0].startswith("Percentile 2.5:")
+    assert fmt.splitlines()[-1].startswith("Percentile 97.5:") and len(fmt.splitlines()) == 8
+    old = main.make_bot("none", publish=False)._numeric_answer_format()
+    assert old.splitlines()[0].startswith("Percentile 10:") and len(old.splitlines()) == 6
+    q = NumericQuestion(question_text="x", id_of_post=1, id_of_question=2, lower_bound=0,
+                        upper_bound=100, open_lower_bound=False, open_upper_bound=False)
+    pts = [(0.025, 5), (0.1, 20), (0.2, 30), (0.4, 45), (0.6, 55), (0.8, 70), (0.9, 80), (0.975, 95)]
+    pl = [Percentile(percentile=p, value=v) for p, v in pts]
+    out, note = main.narrow_percentile_list(pl, q)   # 10..90 = 60% of range -> narrowed
+    assert note and len(out) == 8
+    assert len(NumericDistribution.from_question(out, q).cdf) > 0
+
+
+def test_timing_rules_only_on_v3() -> None:
+    assert "NOT yet been determined" in main.make_bot("none", publish=False, upgraded=True)._timing_assumption()
+    assert main.make_bot("none", publish=False)._timing_assumption() == ""
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_relevant_markets_keep_only_open_binary_on_topic()
+    test_prediction_market_block_never_raises()
+    test_v3_numeric_asks_for_tails_and_the_sdk_accepts_them()
+    test_timing_rules_only_on_v3()
     test_narrow_skips_open_bounds_and_stays_valid_for_the_sdk()
     test_string_closes_do_not_stop_the_forecast()
     test_tournament_failure_does_not_skip_the_next()
