@@ -189,7 +189,7 @@ def test_forecast_llm_one_strong_per_post_across_subquestions_and_reruns() -> No
     """PR #7 review: a conditional post (4 sub-questions x 3 predictions) called the
     strong model 4 times, and forecasting the same question twice called it twice."""
     bot = main.make_bot("none", publish=False, upgraded=True)
-    bot.market_data = bot.prediction_markets = False  # no network here
+    bot.market_data = bot.prediction_markets = bot.source_pages = False  # no network here
     subs = [SimpleNamespace(id_of_question=100 + i, id_of_post=7, page_url="x",
                             question_text="q", background_info="") for i in range(4)]
     models = [bot._forecast_llm(q).model for q in subs for _ in range(3)]
@@ -466,8 +466,46 @@ def test_criteria_search_only_on_main_arm_and_only_for_asknews() -> None:
     assert not shadow.criteria_search
 
 
+def test_source_urls_skip_metaculus_social_and_binaries() -> None:
+    text = ("See https://www.metaculus.com/faq/#definitions and https://x.com/a, data at "
+            "https://stats.example.gov/table.pdf, https://stats.example.gov/latest. "
+            "Also https://news.example.com/p?id=3), https://a.example.org/1 https://b.example.org/2")
+    assert upgrades.source_urls(text) == [
+        "https://stats.example.gov/latest", "https://news.example.com/p?id=3"]
+    assert upgrades.source_urls(None, "") == []
+
+
+def test_source_pages_block_keeps_content_and_never_raises() -> None:
+    page = "Menu\nHome\nSearch\n" + "The agency reported 1,271 new suspected cases in week 44 of 2026.\n" * 80
+
+    def fake(url):
+        if "bad" in url:
+            raise OSError("403")
+        return page
+
+    block = asyncio.run(upgrades.source_pages_block(
+        "Per https://bad.example.org/x and https://good.example.org/y", fetch=fake))
+    assert "### https://good.example.org/y" in block and "bad.example" not in block
+    assert "Menu" not in block and "1,271" in block and "[...]" in block
+    assert len(block) < upgrades.MAX_SOURCE_CHARS + 600
+    assert asyncio.run(upgrades.source_pages_block("no urls here", fetch=fake)) == ""
+    assert asyncio.run(upgrades.source_pages_block(
+        "https://good.example.org/y", fetch=lambda u: "too short")) == ""
+    html = "<html><head><title>t</title><script>x()</script></head><body><p>A &amp; B</p><nav>menu</nav></body></html>"
+    assert upgrades.html_to_text(html) == "A & B"
+
+
+def test_source_pages_only_on_main_arm() -> None:
+    bot = main.make_bot("none", publish=False, upgraded=True)
+    assert bot.source_pages and "+sources" in bot.arm_config
+    assert not main.make_bot("none", publish=False, research_source=bot).source_pages
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_source_urls_skip_metaculus_social_and_binaries()
+    test_source_pages_block_keeps_content_and_never_raises()
+    test_source_pages_only_on_main_arm()
     test_criteria_query_adds_names_and_dates_not_in_title()
     test_criteria_search_only_on_main_arm_and_only_for_asknews()
     test_daily_quota_caps_resets_and_spaces()

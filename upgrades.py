@@ -426,3 +426,100 @@ def criteria_terms(title: str, *texts: str | None) -> list[str]:
 def criteria_query(title: str, criteria: str | None, fine_print: str | None) -> str:
     terms = criteria_terms(title, criteria, fine_print)
     return f"{title} ({'; '.join(terms)})" if terms else title
+
+
+# ---- 7. Resolution source pages (2026-12-13) --------------------------------------
+# Many questions name the page that decides them (a statistics office, a court list,
+# a press release). Reading its current text gives the latest value that news search
+# often misses. Free: plain HTTP. Pages that fail, are not text, or are huge are skipped.
+
+MAX_SOURCE_URLS = 2
+MAX_SOURCE_BYTES = 1_500_000
+MAX_SOURCE_CHARS = 2500  # per page; ~1.3k tokens for 2 pages
+_URL_RE = re.compile(r"https?://[^\s<>\"'\)\]\}]+")
+_SKIP_HOSTS = ("metaculus.com", "twitter.com", "x.com", "facebook.com", "instagram.com",
+               "youtube.com", "tiktok.com", "linkedin.com")
+
+
+def source_urls(*texts: str | None) -> list[str]:
+    out: list[str] = []
+    for text in texts:
+        for u in _URL_RE.findall(text or ""):
+            u = u.rstrip(".,;:!?*_")
+            host = urllib.parse.urlparse(u).netloc.lower()
+            if not host or any(host == h or host.endswith("." + h) for h in _SKIP_HOSTS):
+                continue
+            if u.lower().endswith((".pdf", ".xlsx", ".xls", ".zip", ".csv", ".png", ".jpg")):
+                continue
+            if u not in out:
+                out.append(u)
+    return out[:MAX_SOURCE_URLS]
+
+
+def html_to_text(html: str) -> str:
+    html = re.sub(r"(?is)<(script|style|noscript|svg|head|nav|footer)[^>]*>.*?</\1>", " ", html)
+    html = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h[1-6])>", "\n", html)
+    text = re.sub(r"<[^>]+>", " ", html)
+    import html as _html
+
+    text = _html.unescape(text)
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n", text)
+    return text.strip()
+
+
+def fetch_page_text(url: str, timeout: float = 15.0) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (metac-bot)"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        ctype = (r.headers.get("Content-Type") or "").lower()
+        if not any(t in ctype for t in ("text/html", "text/plain", "json", "xml")):
+            raise ValueError(f"not text: {ctype or 'unknown'}")
+        raw = r.read(MAX_SOURCE_BYTES + 1)
+        if len(raw) > MAX_SOURCE_BYTES:
+            raise ValueError("page too large")
+        charset = r.headers.get_content_charset() or "utf-8"
+    text = raw.decode(charset, errors="replace")
+    return html_to_text(text) if "html" in ctype or "<html" in text[:500].lower() else text
+
+
+def useful_text(text: str) -> str:
+    """Drop menu-like short lines so the truncated snippet holds content."""
+    keep = [
+        ln.strip() for ln in text.splitlines()
+        if len(ln.split()) >= 6 or (re.search(r"\d", ln) and len(ln.split()) >= 2)
+    ]
+    return "\n".join(keep)
+
+
+def format_source_pages(pages: list[tuple[str, str]], fetched_at: datetime) -> str:
+    if not pages:
+        return ""
+    parts = [
+        f"## Resolution source pages (fetched {fetched_at.strftime('%Y-%m-%d %H:%M UTC')})",
+        "Current text of pages named in the resolution criteria, truncated. They may be "
+        "out of date or not yet updated for the period in question.",
+    ]
+    for url, text in pages:
+        snippet = text[:MAX_SOURCE_CHARS]
+        more = " [...]" if len(text) > MAX_SOURCE_CHARS else ""
+        parts.append(f"### {url}\n{snippet}{more}")
+    return "\n\n".join(parts)
+
+
+async def source_pages_block(*texts: str | None, fetch=fetch_page_text) -> str:
+    """Never raises: a page that cannot be read is skipped."""
+    pages: list[tuple[str, str]] = []
+    try:
+        for url in source_urls(*texts):
+            try:
+                text = await asyncio.to_thread(fetch, url)
+            except Exception as e:
+                logger.info(f"SOURCE_PAGE_SKIPPED {url}: {e!r}")
+                continue
+            text = useful_text(text or "")
+            if len(text) >= 200:
+                pages.append((url, text))
+        return format_source_pages(pages, datetime.now(timezone.utc))
+    except Exception as e:
+        logger.warning(f"SOURCE_PAGES_FAILED: {e!r}")
+        return ""
