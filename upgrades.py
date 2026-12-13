@@ -523,3 +523,92 @@ async def source_pages_block(*texts: str | None, fetch=fetch_page_text) -> str:
     except Exception as e:
         logger.warning(f"SOURCE_PAGES_FAILED: {e!r}")
         return ""
+
+
+# ---- 8. Similar resolved Metaculus questions (2026-12-13) -------------------------
+# MiniBench repeats question templates (weekly InfoGripe bulletins, weekly case
+# counts, stock closes). The outcomes of earlier questions in the same series are a
+# free reference class. Metaculus API with the bot's own token; never raises.
+
+MAX_SIMILAR = 3
+MIN_SIMILAR_SHARED = 3
+MIN_SIMILAR_SHARE = 0.5
+
+
+def similar_candidates(title: str, posts: list[dict], exclude_post_id: int | None) -> list[dict]:
+    q_words = set(keywords(title))
+    if len(q_words) < MIN_SIMILAR_SHARED:
+        return []
+    kept = []
+    for p in posts:
+        if not isinstance(p, dict) or p.get("id") == exclude_post_id:
+            continue
+        if p.get("status") != "resolved":
+            continue
+        shared = q_words & set(keywords(str(p.get("title", ""))))
+        if len(shared) >= MIN_SIMILAR_SHARED and len(shared) / len(q_words) >= MIN_SIMILAR_SHARE:
+            kept.append({**p, "_shared": len(shared)})
+    kept.sort(key=lambda p: -p["_shared"])
+    return kept[:MAX_SIMILAR]
+
+
+def _metaculus_json(path: str, token: str | None, timeout: float = 20.0):
+    headers = {"User-Agent": "metac-bot"}
+    if token:
+        headers["Authorization"] = f"Token {token}"
+    req = urllib.request.Request("https://www.metaculus.com" + path, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def format_resolution(q: dict) -> str | None:
+    res = q.get("resolution")
+    if res is None or res in ("annulled", "ambiguous"):
+        return None
+    unit = q.get("unit") or ""
+    return f"{res} {unit}".strip()
+
+
+def format_similar(rows: list[tuple[str, str, str]]) -> str:
+    if not rows:
+        return ""
+    lines = [
+        "## Similar resolved Metaculus questions",
+        "Earlier questions with similar titles and how they resolved. Same series is a "
+        "useful reference class; check that the definition and period really match.",
+    ]
+    for closed, title, res in rows:
+        lines.append(f"- ({closed}) {title} -> resolved: {res}")
+    return "\n".join(lines)
+
+
+async def similar_questions_block(
+    title: str, exclude_post_id: int | None, token: str | None, get_json=_metaculus_json
+) -> str:
+    try:
+        words = keywords(title)
+        if len(words) < MIN_SIMILAR_SHARED:
+            return ""
+        query = urllib.parse.urlencode(
+            {"search": " ".join(words[:6]), "statuses": "resolved", "limit": 10}
+        )
+        found = await asyncio.to_thread(get_json, f"/api/posts/?{query}", token)
+        cands = similar_candidates(title, (found or {}).get("results", []), exclude_post_id)
+        rows = []
+        for p in cands:
+            try:
+                detail = await asyncio.to_thread(get_json, f"/api/posts/{p['id']}/", token)
+            except Exception as e:
+                logger.info(f"SIMILAR_DETAIL_SKIPPED {p.get('id')}: {e!r}")
+                continue
+            q = (detail or {}).get("question") or {}
+            res = format_resolution(q)
+            if res is None:
+                continue
+            closed = str(q.get("scheduled_close_time") or "")[:10]
+            rows.append((closed, str(detail.get("title", p.get("title", ""))), res))
+            await asyncio.sleep(1)
+        return format_similar(rows)
+    except Exception as e:
+        logger.warning(f"SIMILAR_QUESTIONS_FAILED: {e!r}")
+        return ""
