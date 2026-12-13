@@ -17,7 +17,8 @@ import math
 import re
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -311,3 +312,60 @@ async def prediction_market_block(question_text: str, search=search_manifold) ->
     except Exception as e:
         logger.warning(f"PREDICTION_MARKETS_FAILED: {e!r}")
         return ""
+
+
+# ---- 5. Free-tier model quota (2026-12-13) ---------------------------------------
+# Google AI Studio's free tier for gemini-4-hydrogen allowed 5 requests/minute and
+# 20/day per project (AI Studio screen, 2026-12-13). Days reset at midnight Pacific
+# time; we use UTC-8 all year, which during PDT resets an hour after Google does
+# (safe side). The count lives in a file because each scheduled run is a new process.
+
+PACIFIC = timezone(timedelta(hours=-8))
+
+
+class DailyQuota:
+    def __init__(self, path: Path, daily_cap: int, min_interval_s: float, clock=None) -> None:
+        self.path = Path(path)
+        self.daily_cap = daily_cap
+        self.min_interval_s = min_interval_s
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._lock = asyncio.Lock()
+        self._last_call = 0.0
+
+    def _today(self) -> str:
+        return self._clock().astimezone(PACIFIC).strftime("%Y-%m-%d")
+
+    def used_today(self) -> int:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(data, dict) or data.get("date") != self._today():
+            return 0
+        used = data.get("used")
+        return used if isinstance(used, int) and used >= 0 else 0
+
+    def take(self) -> bool:
+        """Count one request if today's cap allows it. Counted before the call, so a
+        failed request still uses a slot, as it does at Google."""
+        used = self.used_today()
+        if used >= self.daily_cap:
+            return False
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.path.write_text(
+                json.dumps({"date": self._today(), "used": used + 1}), encoding="utf-8"
+            )
+        except OSError as e:
+            logger.warning(f"FREE_QUOTA_WRITE_FAILED: {e!r}")
+            return False  # cannot count, so do not spend
+        return True
+
+    async def wait_turn(self, monotonic=None, sleep=asyncio.sleep) -> None:
+        """Space calls at least min_interval_s apart within this process."""
+        now_fn = monotonic or __import__("time").monotonic
+        async with self._lock:
+            wait = self._last_call + self.min_interval_s - now_fn()
+            if wait > 0:
+                await sleep(wait)
+            self._last_call = now_fn()

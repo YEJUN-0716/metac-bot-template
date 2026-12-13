@@ -363,8 +363,94 @@ def test_strong_forecast_counts_twice_in_aggregation() -> None:
     assert shadow._weighted(values, q) == values and "strong_weight" not in shadow.arm_config
 
 
+def test_daily_quota_caps_resets_and_spaces(tmp_path=None) -> None:
+    import tempfile
+    from datetime import datetime, timezone
+    from pathlib import Path
+
+    d = Path(tmp_path or tempfile.mkdtemp())
+    now = [datetime(2026, 12, 13, 10, 0, tzinfo=timezone.utc)]  # 02:00 PST, 12-13
+    q = upgrades.DailyQuota(d / "q.json", daily_cap=2, min_interval_s=13, clock=lambda: now[0])
+    assert q.take() and q.take() and not q.take()
+    assert q.used_today() == 2
+    now[0] = datetime(2026, 12, 14, 7, 59, tzinfo=timezone.utc)  # 23:59 PST, still 12-13
+    assert not q.take()
+    now[0] = datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc)  # 00:00 PST 12-14 -> reset
+    assert q.take() and q.used_today() == 1
+    (d / "q.json").write_text("not json", encoding="utf-8")
+    assert q.used_today() == 0
+
+    slept, t = [], [100.0]
+
+    async def fake_sleep(s):
+        slept.append(s)
+        t[0] += s
+
+    async def two_calls():
+        await q.wait_turn(monotonic=lambda: t[0], sleep=fake_sleep)
+        await q.wait_turn(monotonic=lambda: t[0], sleep=fake_sleep)
+
+    asyncio.run(two_calls())
+    assert slept == [13]
+
+
+def test_free_tier_llm_falls_back_to_luna() -> None:
+    import tempfile
+    from pathlib import Path
+
+    class FakeLuna:
+        calls = 0
+
+        async def invoke(self, prompt):
+            FakeLuna.calls += 1
+            return "luna answer"
+
+    quota = upgrades.DailyQuota(Path(tempfile.mkdtemp()) / "q.json", daily_cap=2, min_interval_s=0)
+    llm = main.FreeTierLlm(model=main.FREE_MODEL, allowed_tries=1, fallback=FakeLuna(), quota=quota)
+    results = iter(["gemini answer", RuntimeError("429 RESOURCE_EXHAUSTED")])
+
+    async def fake_super_invoke(self, prompt, *a, **k):
+        r = next(results)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    orig = main.CappedLlm.invoke
+    main.CappedLlm.invoke = fake_super_invoke
+    try:
+        assert asyncio.run(llm.invoke("p")) == "gemini answer"
+        assert asyncio.run(llm.invoke("p")) == "luna answer"   # 429 -> luna
+        assert asyncio.run(llm.invoke("p")) == "luna answer"   # cap of 2 used -> luna, no call
+    finally:
+        main.CappedLlm.invoke = orig
+    assert FakeLuna.calls == 2 and llm.fallbacks == 2 and quota.used_today() == 2
+
+
+def test_free_model_takes_one_cheap_slot_only_with_a_key() -> None:
+    import os
+
+    old = os.environ.pop("GEMINI_API_KEY", None)
+    try:
+        bot = main.make_bot("none", publish=False, upgraded=True)
+        assert not any(isinstance(m, main.FreeTierLlm) for m in bot.forecast_rotation.models)
+        os.environ["GEMINI_API_KEY"] = "test-key"
+        bot = main.make_bot("none", publish=False, upgraded=True)
+        models = bot.forecast_rotation.models
+        assert [type(m).__name__ for m in models] == ["CappedLlm", "FreeTierLlm", "CappedLlm"]
+        assert "gemini/gemini-4-hydrogen" in bot.arm_config
+        shadow = main.make_bot("none", publish=False, research_source=bot)
+        assert shadow.forecast_rotation is None
+    finally:
+        os.environ.pop("GEMINI_API_KEY", None)
+        if old is not None:
+            os.environ["GEMINI_API_KEY"] = old
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_daily_quota_caps_resets_and_spaces()
+    test_free_tier_llm_falls_back_to_luna()
+    test_free_model_takes_one_cheap_slot_only_with_a_key()
     test_strong_forecast_counts_twice_in_aggregation()
     test_relevant_markets_keep_only_open_binary_on_topic()
     test_prediction_market_block_never_raises()
