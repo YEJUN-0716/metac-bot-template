@@ -573,8 +573,19 @@ def test_similar_questions_keep_same_series_and_never_raise() -> None:
     assert not main.make_bot("none", publish=False, research_source=bot).similar_questions
 
 
+def test_news_caution_in_v3_binary_and_mc_only() -> None:
+    import inspect
+
+    assert "News caution" in main.make_bot("none", publish=False, upgraded=True)._news_caution()
+    assert main.make_bot("none", publish=False)._news_caution() == ""
+    for fn in (main.FallTemplateBot2026._run_forecast_on_binary,
+               main.FallTemplateBot2026._run_forecast_on_multiple_choice):
+        assert "self._news_caution()" in inspect.getsource(fn)
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_news_caution_in_v3_binary_and_mc_only()
     test_similar_questions_keep_same_series_and_never_raise()
     test_v3_multiple_choice_uses_criteria_rationale_not_moderate_spread()
     test_v3_numeric_prompt_starts_from_past_values()
