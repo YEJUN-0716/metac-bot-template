@@ -46,6 +46,8 @@ def narrow_percentiles(
     upper_bound: float | None,
     *,
     zero_point: float | None = None,
+    open_lower_bound: bool = False,
+    open_upper_bound: bool = False,
     max_span_ratio: float = DEFAULT_MAX_SPAN_RATIO,
 ) -> tuple[list[tuple[float, float]], float | None]:
     """Shrink (pct, value) points toward the median when p10..p90 covers more than
@@ -54,13 +56,17 @@ def narrow_percentiles(
     scaled by the same positive factor around the median.
 
     Log-scaled questions (zero_point set) are left alone: a linear width test would
-    misjudge them.
+    misjudge them. So are questions with an open bound: their values may sit outside
+    [lower, upper] and shrinking can move a percentile across a bound the SDK checks
+    (Codex review of PR #7). Every point must already lie inside the bounds.
     """
     if (
         not points
         or lower_bound is None
         or upper_bound is None
         or zero_point is not None
+        or open_lower_bound
+        or open_upper_bound
         or not math.isfinite(lower_bound)
         or not math.isfinite(upper_bound)
         or upper_bound <= lower_bound
@@ -68,6 +74,8 @@ def narrow_percentiles(
     ):
         return points, None
     pts = sorted(points)
+    if any(not lower_bound <= v <= upper_bound for _, v in pts):
+        return points, None
     span = _value_at(pts, 0.9) - _value_at(pts, 0.1)
     ratio = span / (upper_bound - lower_bound)
     if ratio <= max_span_ratio:
@@ -79,9 +87,11 @@ def narrow_percentiles(
 
 # ---- 2. Market data -------------------------------------------------------------
 
-_MARKET_WORDS = re.compile(
-    r"\b(close|closing|stock|share price|shares|trade|trading|ticker|market cap|"
-    r"exchange rate|price)\b",
+# Words that make a parenthesised acronym likely to be a stock ticker. "price" alone
+# is not enough: "Climate Action Tracker (CAT) ... price" is not a stock (PR #7 review).
+_STOCK_WORDS = re.compile(
+    r"\b(stock|stocks|shares?|share price|close at|closing price|ticker|"
+    r"NYSE|NASDAQ|market cap(?:italization)?)\b",
     re.IGNORECASE,
 )
 # "(NVDA)", "(BRK.B)", "ticker: TSLA", "NASDAQ: AAPL"
@@ -108,7 +118,7 @@ def find_market_symbols(text: str) -> list[str]:
     for a, b in _PAIR.findall(text):
         if a != b:
             symbols.append(f"{a}{b}=X")
-    if _MARKET_WORDS.search(text):
+    if _STOCK_WORDS.search(text):
         for m in _TICKER.finditer(text):
             sym = m.group(1) or m.group(2)
             if sym and sym not in _NOT_TICKERS and sym not in _CURRENCIES.split("|"):
@@ -132,14 +142,18 @@ def fetch_yahoo_closes(symbol: str, days: int = 10, timeout: float = 10.0) -> di
     return parse_yahoo_chart(data)
 
 
+def _is_number(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def parse_yahoo_chart(data: dict) -> dict:
     result = data["chart"]["result"][0]
     meta = result.get("meta", {})
     closes = result["indicators"]["quote"][0]["close"]
     rows = [
-        (datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d"), c)
+        (datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d"), float(c))
         for t, c in zip(result.get("timestamp") or [], closes)
-        if c is not None
+        if _is_number(c)
     ]
     if not rows:
         raise ValueError("no closes")
@@ -147,7 +161,9 @@ def parse_yahoo_chart(data: dict) -> dict:
         "symbol": meta.get("symbol"),
         "name": meta.get("longName") or meta.get("shortName") or "",
         "currency": meta.get("currency") or "",
-        "last_price": meta.get("regularMarketPrice"),
+        "last_price": (
+            float(meta["regularMarketPrice"]) if _is_number(meta.get("regularMarketPrice")) else None
+        ),
         "rows": rows,
     }
 
@@ -164,7 +180,7 @@ def format_market_block(quotes: list[dict], fetched_at: datetime) -> str:
         closes = ", ".join(f"{d} {c:,.6g}" for d, c in q["rows"][-7:])
         name = f" ({q['name']})" if q["name"] else ""
         last = q["last_price"]
-        last_txt = f"; latest price {last:,.6g}" if isinstance(last, (int, float)) else ""
+        last_txt = f"; latest price {last:,.6g}" if last is not None else ""
         lines.append(f"- {q['symbol']}{name}, {q['currency']}: {closes}{last_txt}")
     return "\n".join(lines)
 
@@ -172,23 +188,29 @@ def format_market_block(quotes: list[dict], fetched_at: datetime) -> str:
 async def market_data_block(text: str, fetch=fetch_yahoo_closes) -> str:
     """Market block for the question text, or "" when nothing matched or all failed.
     Never raises: missing market data must not block a forecast."""
-    symbols = find_market_symbols(text)
-    quotes = []
-    for s in symbols:
-        try:
-            quotes.append(await asyncio.to_thread(fetch, s))
-        except Exception as e:
-            logger.warning(f"MARKET_DATA_FAILED {s}: {e!r}")
-    return format_market_block(quotes, datetime.now(timezone.utc))
+    try:
+        symbols = find_market_symbols(text)
+        quotes = []
+        for s in symbols:
+            try:
+                quotes.append(await asyncio.to_thread(fetch, s))
+            except Exception as e:
+                logger.warning(f"MARKET_DATA_FAILED {s}: {e!r}")
+        return format_market_block(quotes, datetime.now(timezone.utc))
+    except Exception as e:  # formatting or parsing surprises must not stop a forecast
+        logger.warning(f"MARKET_DATA_FAILED block: {e!r}")
+        return ""
 
 
 # ---- 3. Model mix ---------------------------------------------------------------
 
 
 class ModelRotation:
-    """Hands out models in a fixed cycle per question: the n-th forecast call for a
-    question gets models[n % len(models)]. With models = [strong, cheap, cheap] and
-    3 predictions per question, every question gets exactly one strong forecast."""
+    """Hands out models per key (a Metaculus post): the n-th forecast call for a key
+    gets models[n] while n < len(models), and the last model after that. With
+    models = [strong, cheap, cheap] a post gets at most one strong forecast in this
+    process, even when it is a conditional question with several sub-questions or is
+    forecast twice (PR #7 review). Counts are never reset."""
 
     def __init__(self, models: list) -> None:
         if not models:
@@ -199,7 +221,4 @@ class ModelRotation:
     def next(self, key: object):
         n = self._counts.get(key, 0)
         self._counts[key] = n + 1
-        return self.models[n % len(self.models)]
-
-    def reset(self, key: object) -> None:
-        self._counts.pop(key, None)
+        return self.models[min(n, len(self.models) - 1)]

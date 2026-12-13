@@ -37,6 +37,33 @@ def test_narrow_shrinks_only_wide_distributions() -> None:
     assert upgrades.narrow_percentiles(wide, 100, 0)[1] is None
 
 
+def test_narrow_skips_open_bounds_and_stays_valid_for_the_sdk() -> None:
+    """PR #7 review: with an open upper bound, a valid p10=100..p90=200 forecast on
+    [0, 100] was narrowed to p10=135 and the SDK rejected it."""
+    from forecasting_tools import DiscreteQuestion, NumericDistribution, NumericQuestion
+
+    raw = [(0.1, 100), (0.2, 120), (0.4, 150), (0.6, 160), (0.8, 180), (0.9, 200)]
+    pl = [Percentile(percentile=p, value=v) for p, v in raw]
+    for cls, extra in ((NumericQuestion, {}), (DiscreteQuestion, {"cdf_size": 102})):
+        q = cls(question_text="x", id_of_post=1, id_of_question=2, lower_bound=0,
+                upper_bound=100, open_lower_bound=False, open_upper_bound=True, **extra)
+        out, note = main.narrow_percentile_list(pl, q)
+        assert (out, note) == (pl, "")
+        assert len(NumericDistribution.from_question(out, q).cdf) > 0
+    # Closed bounds: narrowed values stay inside and the SDK accepts them.
+    closed = [(0.1, 2), (0.2, 15), (0.4, 40), (0.6, 60), (0.8, 85), (0.9, 98)]
+    pl = [Percentile(percentile=p, value=v) for p, v in closed]
+    for cls, extra in ((NumericQuestion, {}), (DiscreteQuestion, {"cdf_size": 102})):
+        q = cls(question_text="x", id_of_post=1, id_of_question=2, lower_bound=0,
+                upper_bound=100, open_lower_bound=False, open_upper_bound=False, **extra)
+        out, note = main.narrow_percentile_list(pl, q)
+        assert note and all(0 <= x.value <= 100 for x in out)
+        assert len(NumericDistribution.from_question(out, q).cdf) > 0
+    # Values already outside the bounds are left alone.
+    outside = [(0.1, -10.0), (0.5, 50.0), (0.9, 90.0)]
+    assert upgrades.narrow_percentiles(outside, 0, 100)[1] is None
+
+
 def test_narrow_percentile_list_uses_question_bounds() -> None:
     q = SimpleNamespace(lower_bound=0.0, upper_bound=100.0, zero_point=None)
     pl = [Percentile(percentile=p, value=v) for p, v in [(0.1, 5), (0.5, 50), (0.9, 95)]]
@@ -57,7 +84,9 @@ def test_find_market_symbols() -> None:
     assert f("How many UN (UN) members will vote in favour?") == []
     assert f("What will the WHO (WHO) report as the price of care?") == []
     assert f("How many measles cases will Bangladesh (BGD) report?") == []
-    many = "Prices: (AAA) (BBB) (CCC) (DDD) close"
+    # PR #7 review: "price" alone made this acronym a ticker.
+    assert f("Will the Climate Action Tracker (CAT) rate the carbon price as adequate?") == []
+    many = "Stock prices: (AAA) (BBB) (CCC) (DDD)"
     assert len(f(many)) == upgrades.MAX_SYMBOLS
 
 
@@ -89,6 +118,25 @@ def test_parse_and_format_yahoo_chart() -> None:
     assert upgrades.format_market_block([], datetime.now(timezone.utc)) == ""
 
 
+def test_string_closes_do_not_stop_the_forecast() -> None:
+    """PR #7 review: a string close passed parsing and then crashed formatting,
+    outside the per-symbol try, which stopped the main arm."""
+    data = {"chart": {"result": [{
+        "meta": {"symbol": "NVDA", "currency": "USD", "regularMarketPrice": "191.5"},
+        "timestamp": [_ts("2026-12-11"), _ts("2026-12-12")],
+        "indicators": {"quote": [{"close": ["188.0", 189.5]}]},
+    }]}}
+    q = upgrades.parse_yahoo_chart(data)
+    assert q["rows"] == [("2026-12-12", 189.5)] and q["last_price"] is None
+
+    def bad_shape(symbol):
+        return {"symbol": "X", "name": "", "currency": "", "last_price": None,
+                "rows": [("2026-12-12", "not a number")]}
+
+    text = "What will NVIDIA (NVDA) stock close at?"
+    assert asyncio.run(upgrades.market_data_block(text, fetch=bad_shape)) == ""
+
+
 def test_market_block_never_raises() -> None:
     def broken(symbol):
         raise OSError("offline")
@@ -98,12 +146,12 @@ def test_market_block_never_raises() -> None:
     assert asyncio.run(upgrades.market_data_block("Will it rain?", fetch=broken)) == ""
 
 
-def test_rotation_gives_one_strong_per_question() -> None:
+def test_rotation_gives_at_most_one_strong_per_post() -> None:
     r = upgrades.ModelRotation(["strong", "cheap", "cheap"])
     assert [r.next(1) for _ in range(3)] == ["strong", "cheap", "cheap"]
     assert r.next(2) == "strong"
-    r.reset(1)
-    assert r.next(1) == "strong"
+    # More calls on the same post (conditional sub-questions, a second pass) stay cheap.
+    assert [r.next(1) for _ in range(9)] == ["cheap"] * 9
 
 
 def test_make_bot_upgrades_main_arm_only() -> None:
@@ -135,25 +183,29 @@ def test_strong_model_is_priced_for_the_cost_cap() -> None:
     assert cost["output_cost_per_token"] == main.STRONG_MODEL_PRICES[main.STRONG_MODEL][1]
 
 
-def test_forecast_llm_follows_rotation_and_research_resets_it() -> None:
+def test_forecast_llm_one_strong_per_post_across_subquestions_and_reruns() -> None:
+    """PR #7 review: a conditional post (4 sub-questions x 3 predictions) called the
+    strong model 4 times, and forecasting the same question twice called it twice."""
     bot = main.make_bot("none", publish=False, upgraded=True)
     bot.market_data = False  # no network here
-    q = SimpleNamespace(id_of_question=7, page_url="x", question_text="q",
-                        background_info="")
-    got = [bot._forecast_llm(q).model for _ in range(2)]
-    assert got[0] == main.STRONG_MODEL and got[1] == main.CHEAP_MODEL
+    subs = [SimpleNamespace(id_of_question=100 + i, id_of_post=7, page_url="x",
+                            question_text="q", background_info="") for i in range(4)]
+    models = [bot._forecast_llm(q).model for q in subs for _ in range(3)]
+    assert models.count(main.STRONG_MODEL) == main.STRONG_PREDICTIONS
 
     async def run():
         bot._fetch_research = lambda question: asyncio.sleep(0, result="r")
-        assert await bot.run_research(q) == "r"
+        assert await bot.run_research(subs[0]) == "r"  # research no longer resets
 
     asyncio.run(run())
-    assert bot._forecast_llm(q).model == main.STRONG_MODEL
+    assert bot._forecast_llm(subs[0]).model == main.CHEAP_MODEL
+    other = SimpleNamespace(id_of_question=9, id_of_post=None, page_url="x")
+    assert bot._forecast_llm(other).model == main.STRONG_MODEL  # falls back to question id
 
 
 def test_market_data_reaches_main_but_not_shared_research() -> None:
     bot = main.make_bot("none", publish=False, upgraded=True)
-    q = SimpleNamespace(id_of_question=8, page_url="x",
+    q = SimpleNamespace(id_of_question=8, id_of_post=8, page_url="x",
                         question_text="What will NVIDIA (NVDA) stock close at?",
                         background_info="")
 
@@ -178,15 +230,35 @@ def test_market_data_reaches_main_but_not_shared_research() -> None:
     asyncio.run(run())
 
 
+def test_tournament_failure_does_not_skip_the_next() -> None:
+    """PR #7 review: in tournament mode a failure loading the Fall questions skipped
+    MiniBench too."""
+    calls = []
+
+    class FakeBot:
+        async def forecast_on_tournament(self, tid, return_exceptions=True):
+            calls.append(tid)
+            if tid == "fall":
+                raise RuntimeError("Fall list unavailable")
+            return ["minibench report"]
+
+    out = main.forecast_each_tournament(FakeBot(), ["fall", "minibench"])
+    assert calls == ["fall", "minibench"]
+    assert isinstance(out[0], RuntimeError) and out[1] == "minibench report"
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_narrow_skips_open_bounds_and_stays_valid_for_the_sdk()
+    test_string_closes_do_not_stop_the_forecast()
+    test_tournament_failure_does_not_skip_the_next()
     test_narrow_percentile_list_uses_question_bounds()
     test_find_market_symbols()
     test_parse_and_format_yahoo_chart()
     test_market_block_never_raises()
-    test_rotation_gives_one_strong_per_question()
+    test_rotation_gives_at_most_one_strong_per_post()
     test_make_bot_upgrades_main_arm_only()
     test_strong_model_is_priced_for_the_cost_cap()
-    test_forecast_llm_follows_rotation_and_research_resets_it()
+    test_forecast_llm_one_strong_per_post_across_subquestions_and_reruns()
     test_market_data_reaches_main_but_not_shared_research()
     print("ok")

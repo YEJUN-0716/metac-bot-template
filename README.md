@@ -38,9 +38,9 @@ Main tournament count assumes 300–400 questions per season spread evenly over 
 Why: in 42 scored questions (2026-10-22 to 12-02) the bot lost nearly all its points on numeric (-35.2) and discrete (-22.6) questions by spreading p10..p90 over ~90% of the range. Binary was +13.6.
 
 - **Numeric prompt v3:** anchor on the current value, median first, calibrated 10/90 (no "set wide intervals").
-- **Narrowing:** if p10..p90 covers more than `MAX_SPAN_RATIO` (default 0.5) of the question range, shrink toward the median. Log-scaled questions are skipped.
+- **Narrowing:** if p10..p90 covers more than `MAX_SPAN_RATIO` (default 0.5) of the question range, shrink toward the median. Log-scaled questions, open-bound questions and forecasts with values outside the bounds are skipped.
 - **Market data:** tickers like `(NVDA)` in market questions and pairs like `USD/JPY` get recent Yahoo Finance daily closes appended to the main arm's research (free, no key; failures are ignored).
-- **Model mix:** `STRONG_PREDICTIONS` (default 1) of the 3 forecasts use `STRONG_MODEL` (default `openrouter/openai/gpt-6.2-sol`, $2/$10 per 1M tokens on 2026-12-13); the rest stay on gpt-6-luna. The model must be listed in `STRONG_MODEL_PRICES` so the per-run cap can see its cost.
+- **Model mix:** at most `STRONG_PREDICTIONS` (default 1) forecasts per Metaculus post (conditional sub-questions and reruns included) use `STRONG_MODEL` (default `openrouter/openai/gpt-6.2-sol`, $2/$10 per 1M tokens on 2026-12-13); the rest stay on gpt-6-luna. The model must be listed in `STRONG_MODEL_PRICES` so the per-run cap can see its cost.
 - **Shadow arm** keeps the previous setup (luna only, prompt v2, research without market data), so each log row compares the whole bundle against the old bot.
 - `MAIN_UPGRADES=off` restores the previous main arm. Offline check: `python test_upgrades.py`.
 

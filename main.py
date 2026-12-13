@@ -381,7 +381,9 @@ class FallTemplateBot2026(ForecastBot):
     def _forecast_llm(self, question: MetaculusQuestion) -> GeneralLlm:
         if self.forecast_rotation is None:
             return self.get_llm("default", "llm")
-        return self.forecast_rotation.next(question.id_of_question)
+        # Key by post: conditional sub-questions share one post and one strong forecast.
+        key = question.id_of_post or question.id_of_question
+        return self.forecast_rotation.next(key)
 
     @cached_property
     def _shared_research(self) -> dict[int, asyncio.Future[str]]:
@@ -496,10 +498,6 @@ class FallTemplateBot2026(ForecastBot):
         if shared_research is not None and not shared_research.done():
             # The shadow gets the research without market data (old baseline).
             shared_research.set_result(research)
-        if self.forecast_rotation is not None:
-            # Research runs once per question before its forecasts: restart the cycle
-            # so each question gets the strong model exactly STRONG_PREDICTIONS times.
-            self.forecast_rotation.reset(question_id)
         if self.market_data:
             block = await upgrades.market_data_block(
                 f"{question.question_text}\n{question.background_info or ''}"
@@ -1134,6 +1132,8 @@ def narrow_percentile_list(
         question.lower_bound,
         question.upper_bound,
         zero_point=getattr(question, "zero_point", None),
+        open_lower_bound=bool(getattr(question, "open_lower_bound", False)),
+        open_upper_bound=bool(getattr(question, "open_upper_bound", False)),
         max_span_ratio=MAX_SPAN_RATIO,
     )
     if factor is None:
@@ -1143,6 +1143,22 @@ def narrow_percentile_list(
         f"question range, so it was narrowed toward the median by a factor of {factor:.2f}."
     )
     return [Percentile(percentile=p, value=v) for p, v in narrowed], note
+
+
+def forecast_each_tournament(bot: FallTemplateBot2026, tournament_ids: list) -> list:
+    """Forecast each tournament on its own, so a failure loading one (e.g. the Fall
+    question list) does not skip the next (MiniBench). A failed tournament adds its
+    exception to the list, like return_exceptions=True does per question."""
+    reports: list = []
+    for tournament_id in tournament_ids:
+        try:
+            reports += asyncio.run(
+                bot.forecast_on_tournament(tournament_id, return_exceptions=True)
+            )
+        except Exception as e:
+            logger.error(f"TOURNAMENT_FAILED {tournament_id}: {e!r}")
+            reports.append(e)
+    return reports
 
 
 def make_bot(
@@ -1254,17 +1270,9 @@ if __name__ == "__main__":
             )
         )
     elif run_mode == "tournament":
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
-            )
+        forecast_reports = forecast_each_tournament(
+            template_bot, [client.CURRENT_AI_COMPETITION_ID, client.CURRENT_MINIBENCH_ID]
         )
-        minibench_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
-            )
-        )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
