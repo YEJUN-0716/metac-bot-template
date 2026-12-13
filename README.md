@@ -17,7 +17,7 @@ Set up to last the rest of the fall 2026 season on a **$5 OpenRouter balance**.
 - **Model:** `openrouter/openai/gpt-6-luna` for forecasting and parsing ($0.10 / 1M input, $0.50 / 1M output, [OpenRouter models API](https://openrouter.ai/api/v1/models), checked 2026-10-21). Research summaries are disabled.
 - **Research:** AskNews (free for registered bots) when `ASKNEWS_CLIENT_ID` + `ASKNEWS_SECRET` are set; otherwise no research. No paid search is ever used.
 - **Predictions per question:** 3 (template default 5); the median of the 3 is submitted.
-- **What runs:** MiniBench every 20 minutes via the local scheduled task (`scripts/run_local.ps1`). The GitHub Actions MiniBench workflow is manual only.
+- **What runs:** Fall 2026 FutureEval tournament + MiniBench (`--mode tournament`) every 20 minutes via the local scheduled task (`scripts/run_local.ps1`), since 2026-12-13. The GitHub Actions MiniBench workflow is manual only.
 - **Cap:** each run stops calling the LLM after `MAX_COST_PER_RUN_USD` (default $0.5). Unforecast questions are retried next run.
 - **Rate limit:** at most `MAX_REQUESTS_PER_MINUTE` (default 15) LLM requests per minute across the whole run, because new OpenRouter accounts get 20/min per model. Failed calls (e.g. 429) are retried up to 5 times with 5–60 s backoff.
 
@@ -32,6 +32,17 @@ Estimate (rough, not measured): ~$0.005 per prediction (≈6k input + 3.5k outpu
 | **3 predictions, MiniBench only (chosen)** | ~240 | **~$3.6** |
 
 Main tournament count assumes 300–400 questions per season spread evenly over ~15 weeks; MiniBench is ~60 questions per 2-week round. To add the main tournament back once there is more budget, change `--mode minibench` to nothing in `.github/workflows/run_bot_on_tournament.yaml`. Offline check: `python test_budget.py`.
+
+## Main-arm upgrades (2026-12-13)
+
+Why: in 42 scored questions (2026-10-22 to 12-02) the bot lost nearly all its points on numeric (-35.2) and discrete (-22.6) questions by spreading p10..p90 over ~90% of the range. Binary was +13.6.
+
+- **Numeric prompt v3:** anchor on the current value, median first, calibrated 10/90 (no "set wide intervals").
+- **Narrowing:** if p10..p90 covers more than `MAX_SPAN_RATIO` (default 0.5) of the question range, shrink toward the median. Log-scaled questions, open-bound questions and forecasts with values outside the bounds are skipped.
+- **Market data:** tickers like `(NVDA)` in market questions and pairs like `USD/JPY` get recent Yahoo Finance daily closes appended to the main arm's research (free, no key; failures are ignored).
+- **Model mix:** at most `STRONG_PREDICTIONS` (default 1) forecasts per Metaculus post (conditional sub-questions and reruns included) use `STRONG_MODEL` (default `openrouter/openai/gpt-6.2-sol`, $2/$10 per 1M tokens on 2026-12-13); the rest stay on gpt-6-luna. The model must be listed in `STRONG_MODEL_PRICES` so the per-run cap can see its cost.
+- **Shadow arm** keeps the previous setup (luna only, prompt v2, research without market data), so each log row compares the whole bundle against the old bot.
+- `MAIN_UPGRADES=off` restores the previous main arm. Offline check: `python test_upgrades.py`.
 
 ## 30min Video Tutorial
 This tutorial shows you how to set up our template bot so you can start forecasting in the tournament.
