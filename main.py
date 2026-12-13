@@ -268,7 +268,7 @@ def arm_config_name(
         model = "+".join(names)
     research = "shared" if shared_research else GeneralLlm.to_model_name(llms["researcher"])
     if market:
-        research += "+market+pm+criteria+sources"
+        research += "+market+pm+criteria+sources+similar"
     prompt = f"|prompt={prompt_version}" if prompt_version != "v1" else ""
     extra = f"|narrow={MAX_SPAN_RATIO:g}" if narrow else ""
     if rotation is not None and STRONG_WEIGHT > 1:
@@ -447,6 +447,7 @@ class FallTemplateBot2026(ForecastBot):
     prediction_markets: bool = False
     criteria_search: bool = False
     source_pages: bool = False
+    similar_questions: bool = False
 
     def _timing_assumption(self) -> str:
         """v3: guard against the costly misreadings seen in our log and other bots'
@@ -647,6 +648,12 @@ class FallTemplateBot2026(ForecastBot):
                 research = f"{research}\n\n{block}" if research else block
         if self.prediction_markets:
             block = await upgrades.prediction_market_block(question.question_text)
+            if block:
+                research = f"{research}\n\n{block}" if research else block
+        if self.similar_questions:
+            block = await upgrades.similar_questions_block(
+                question.question_text, question.id_of_post, os.getenv("METACULUS_TOKEN")
+            )
             if block:
                 research = f"{research}\n\n{block}" if research else block
         if self.source_pages:
@@ -1347,6 +1354,7 @@ def make_bot(
         bot.prediction_markets = True
         bot.criteria_search = True
         bot.source_pages = True
+        bot.similar_questions = True
         if STRONG_PREDICTIONS:
             cheap = llms["default"]
             rest = [cheap] * (PREDICTIONS_PER_QUESTION - STRONG_PREDICTIONS)

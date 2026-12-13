@@ -189,7 +189,7 @@ def test_forecast_llm_one_strong_per_post_across_subquestions_and_reruns() -> No
     """PR #7 review: a conditional post (4 sub-questions x 3 predictions) called the
     strong model 4 times, and forecasting the same question twice called it twice."""
     bot = main.make_bot("none", publish=False, upgraded=True)
-    bot.market_data = bot.prediction_markets = bot.source_pages = False  # no network here
+    bot.market_data = bot.prediction_markets = bot.source_pages = bot.similar_questions = False  # no network here
     subs = [SimpleNamespace(id_of_question=100 + i, id_of_post=7, page_url="x",
                             question_text="q", background_info="") for i in range(4)]
     models = [bot._forecast_llm(q).model for q in subs for _ in range(3)]
@@ -532,8 +532,50 @@ def test_v3_multiple_choice_uses_criteria_rationale_not_moderate_spread() -> Non
     assert "moderate probability on most options" in seen["v1"]  # old arm unchanged
 
 
+def test_similar_questions_keep_same_series_and_never_raise() -> None:
+    title = "How many new suspected measles cases will Bangladesh DGHS report for week 49?"
+    search = {"results": [
+        {"id": 1, "status": "resolved", "title": "How many new suspected measles cases will Bangladesh's DGHS report on 13 November?"},
+        {"id": 2, "status": "resolved", "title": "Will Bitcoin close above $100k?"},
+        {"id": 3, "status": "open", "title": "How many suspected measles cases will Bangladesh DGHS report next week?"},
+        {"id": 9, "status": "resolved", "title": title},
+        {"id": 4, "status": "resolved", "title": "Bangladesh DGHS measles cases annulled question"},
+    ]}
+    details = {
+        1: {"title": "Measles Bangladesh 13 Nov", "question": {"resolution": 1271.0, "unit": "cases", "scheduled_close_time": "2026-11-02T00:00:00Z"}},
+        4: {"title": "x", "question": {"resolution": "annulled"}},
+    }
+
+    def fake(path, token):
+        if path.startswith("/api/posts/?"):
+            assert "statuses=resolved" in path
+            return search
+        pid = int(path.strip("/").split("/")[-1])
+        return details[pid]
+
+    async def no_sleep(_):
+        return None
+
+    orig_sleep = upgrades.asyncio.sleep
+    upgrades.asyncio.sleep = no_sleep
+    try:
+        block = asyncio.run(upgrades.similar_questions_block(title, 9, "t", get_json=fake))
+        assert "(2026-11-02) Measles Bangladesh 13 Nov -> resolved: 1271.0 cases" in block
+        assert "Bitcoin" not in block and "annulled" not in block
+        def broken(path, token):
+            raise OSError("429")
+        assert asyncio.run(upgrades.similar_questions_block(title, 9, "t", get_json=broken)) == ""
+        assert asyncio.run(upgrades.similar_questions_block("Will it?", 9, "t", get_json=fake)) == ""
+    finally:
+        upgrades.asyncio.sleep = orig_sleep
+    bot = main.make_bot("none", publish=False, upgraded=True)
+    assert bot.similar_questions and "+similar" in bot.arm_config
+    assert not main.make_bot("none", publish=False, research_source=bot).similar_questions
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_similar_questions_keep_same_series_and_never_raise()
     test_v3_multiple_choice_uses_criteria_rationale_not_moderate_spread()
     test_v3_numeric_prompt_starts_from_past_values()
     test_source_urls_skip_metaculus_social_and_binaries()
