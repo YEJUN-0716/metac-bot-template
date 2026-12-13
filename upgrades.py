@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import re
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -222,3 +223,91 @@ class ModelRotation:
         n = self._counts.get(key, 0)
         self._counts[key] = n + 1
         return self.models[min(n, len(self.models) - 1)]
+
+
+# ---- 4. Prediction markets (2026-12-13) ------------------------------------------
+# Manifold's public search API (no key). Polymarket's API was unreachable from the
+# bot PC on 2026-12-13, so it is not used. Search is fuzzy, so markets are kept only
+# when they share enough distinctive words with the question.
+
+_STOPWORDS = {
+    "will", "what", "when", "which", "who", "whom", "does", "the", "and", "for", "from",
+    "with", "that", "this", "than", "more", "less", "before", "after", "between", "into",
+    "over", "under", "about", "above", "below", "have", "has", "been", "being", "their",
+    "there", "they", "least", "most", "much", "many", "how", "according", "report",
+    "reported", "official", "data", "value", "close", "closing", "end", "date", "year",
+    "month", "week", "day", "per", "cent", "percent", "number", "total", "first", "last",
+    "next", "new", "any", "its", "his", "her", "out", "not", "yes",
+}
+MIN_SHARED_WORDS = 2
+MIN_SHARED_SHARE = 0.4
+MAX_MARKETS = 3
+
+
+def keywords(text: str) -> list[str]:
+    words = re.findall(r"[A-Za-z][A-Za-z\-']+", text)
+    out: list[str] = []
+    for w in words:
+        lw = w.lower().strip("-'")
+        if len(lw) > 2 and lw not in _STOPWORDS and lw not in out:
+            out.append(lw)
+    return out
+
+
+def relevant_markets(question_text: str, markets: list[dict]) -> list[dict]:
+    """Open binary markets sharing enough distinctive words with the question."""
+    q_words = set(keywords(question_text))
+    if not q_words:
+        return []
+    kept = []
+    for m in markets:
+        if m.get("isResolved") or m.get("outcomeType") != "BINARY":
+            continue
+        prob = m.get("probability")
+        if not _is_number(prob):
+            continue
+        shared = q_words & set(keywords(str(m.get("question", ""))))
+        if len(shared) >= MIN_SHARED_WORDS and len(shared) / len(q_words) >= MIN_SHARED_SHARE:
+            kept.append({**m, "_shared": len(shared)})
+    kept.sort(key=lambda m: (-m["_shared"], -(m.get("volume") or 0)))
+    return kept[:MAX_MARKETS]
+
+
+def search_manifold(term: str, timeout: float = 10.0) -> list[dict]:
+    url = "https://api.manifold.markets/v0/search-markets?" + urllib.parse.urlencode(
+        {"term": term, "limit": 20, "filter": "open"}
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "metac-bot"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    return data if isinstance(data, list) else []
+
+
+def format_prediction_markets(markets: list[dict], fetched_at: datetime) -> str:
+    if not markets:
+        return ""
+    lines = [
+        f"## Prediction markets (Manifold, fetched {fetched_at.strftime('%Y-%m-%d %H:%M UTC')})",
+        "These may ask a slightly different question. Use one only if it is about the same "
+        "event and resolution; play-money markets with little volume are weak evidence.",
+    ]
+    for m in markets:
+        vol = m.get("volume")
+        vol_txt = f", volume {vol:,.0f}" if _is_number(vol) else ""
+        lines.append(f"- \"{m.get('question', '')}\": {m['probability']:.0%}{vol_txt} ({m.get('url', '')})")
+    return "\n".join(lines)
+
+
+async def prediction_market_block(question_text: str, search=search_manifold) -> str:
+    """Never raises: missing market data must not block a forecast."""
+    try:
+        words = keywords(question_text)
+        if len(words) < MIN_SHARED_WORDS:
+            return ""
+        markets = await asyncio.to_thread(search, " ".join(words[:6]))
+        return format_prediction_markets(
+            relevant_markets(question_text, markets), datetime.now(timezone.utc)
+        )
+    except Exception as e:
+        logger.warning(f"PREDICTION_MARKETS_FAILED: {e!r}")
+        return ""
