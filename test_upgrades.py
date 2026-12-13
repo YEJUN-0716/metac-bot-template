@@ -501,8 +501,17 @@ def test_source_pages_only_on_main_arm() -> None:
     assert not main.make_bot("none", publish=False, research_source=bot).source_pages
 
 
+def test_v3_numeric_prompt_starts_from_past_values() -> None:
+    import inspect
+
+    src = inspect.getsource(main.FallTemplateBot2026._run_forecast_on_numeric)
+    assert "past values of this exact quantity" in src
+    assert "latest value plus that typical change" in src
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_v3_numeric_prompt_starts_from_past_values()
     test_source_urls_skip_metaculus_social_and_binaries()
     test_source_pages_block_keeps_content_and_never_raises()
     test_source_pages_only_on_main_arm()
