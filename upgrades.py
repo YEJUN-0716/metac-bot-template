@@ -369,3 +369,60 @@ class DailyQuota:
             if wait > 0:
                 await sleep(wait)
             self._last_call = now_fn()
+
+
+# ---- 6. Resolution-criteria search terms (2026-12-13) ----------------------------
+# AskNews was searched with the question title only. The worst loss in our log
+# (Dail Second Stage, -50.9) hinged on names and dates that are in the resolution
+# criteria, not the title. Same number of AskNews calls: the terms are appended to
+# the one query the library already sends.
+
+MAX_CRITERIA_TERMS = 8
+_MONTHS = (
+    "January|February|March|April|May|June|July|August|September|October|November|December"
+)
+_DATE_RE = re.compile(
+    rf"\b(?:\d{{1,2}} (?:{_MONTHS})(?: \d{{4}})?|(?:{_MONTHS}) \d{{1,2}}(?:, \d{{4}})?)\b"
+)
+_NAME_RE = re.compile(r"\b(?:[A-Z][\w'À-ɏ\-]+|[A-Z]{2,}\d*)(?: (?:[A-Z][\w'À-ɏ\-]+|of|de|for))*")
+_GENERIC = {
+    "The", "This", "If", "In", "On", "For", "A", "An", "It", "Any", "Otherwise", "Yes",
+    "No", "Note", "Questions", "Question", "Metaculus", "UTC", "Resolution", "Resolves",
+    "Will", "What", "When", "Which", "How", "Who", "Each", "All", "See", "Fine", "Print",
+}
+
+
+def criteria_terms(title: str, *texts: str | None) -> list[str]:
+    """Dates and proper names from the criteria that the title does not already have."""
+    title_l = title.lower()
+    out: list[str] = []
+
+    def add(term: str) -> None:
+        term = term.strip(" .,;:")
+        words = term.split()
+        while words and words[0] in _GENERIC:
+            words = words[1:]
+        while words and words[-1] in ("of", "de", "for"):
+            words = words[:-1]
+        term = " ".join(words)
+        if len(term) < 3 or term.lower() in title_l:
+            return
+        if any(term.lower() in t.lower() for t in out):
+            return  # already covered, e.g. "December" inside "December 31, 2026"
+        out.append(term)
+
+    for text in texts:
+        if not text:
+            continue
+        for m in _DATE_RE.finditer(text):
+            add(m.group(0))
+        for m in _NAME_RE.finditer(text):
+            add(m.group(0))
+        if len(out) >= MAX_CRITERIA_TERMS:
+            break
+    return out[:MAX_CRITERIA_TERMS]
+
+
+def criteria_query(title: str, criteria: str | None, fine_print: str | None) -> str:
+    terms = criteria_terms(title, criteria, fine_print)
+    return f"{title} ({'; '.join(terms)})" if terms else title
