@@ -449,6 +449,20 @@ class FallTemplateBot2026(ForecastBot):
     source_pages: bool = False
     similar_questions: bool = False
 
+    def _news_caution(self) -> str:
+        """v3, binary and MC: in the scored log the arm with AskNews news lost to the
+        no-news arm on 12 of 15 paired questions, mostly by following dramatic
+        headlines (e.g. a grand-jury question). Weak signal, free to try."""
+        if self.prompt_version != "v3":
+            return ""
+        return clean_indents(
+            """
+            News caution:
+            - News coverage over-represents dramatic developments and speculation. Count only events that have actually happened, not predictions or rumours in articles.
+            - Ask what concrete steps must still occur before the resolution date for the outcome to change, and how often such steps finish in that much time.
+            """
+        )
+
     def _timing_assumption(self) -> str:
         """v3: guard against the costly misreadings seen in our log and other bots'
         (an event treated as already settled, or 'before <date>' read backwards)."""
@@ -778,6 +792,7 @@ class FallTemplateBot2026(ForecastBot):
             (d) A brief description of a scenario that results in a Yes outcome.
 
             {rationale}
+            {self._news_caution()}
             {self._get_conditional_disclaimer_if_necessary(question)}
 
             The last thing you write is your final answer as: "Probability: ZZ%", 0-100
@@ -860,6 +875,7 @@ class FallTemplateBot2026(ForecastBot):
 
             {self._get_conditional_disclaimer_if_necessary(question)}
             {rationale}
+            {self._news_caution()}
             {self._timing_assumption()}
 
             The last thing you write is your final probabilities for the N options in this order {question.options} as:
