@@ -816,8 +816,8 @@ class FallTemplateBot2026(ForecastBot):
             "the status quo outcome since the world changes slowly most of the time, and (2) good "
             "forecasters leave some moderate probability on most options to account for unexpected outcomes."
         )
-        if self.prompt_version == "v2":
-            # Replace the v1 status-quo weighting and moderate-probability sentence with criteria-based selection.
+        if self.prompt_version in ("v2", "v3"):
+            # v2 and v3: replace the v1 "moderate probability on most options" sentence with criteria-based selection.
             rationale = (
                 "You write your rationale by applying the question's resolution criteria exactly as written. "
                 "The option that resolves is the one the criteria select at resolution time."

@@ -509,8 +509,32 @@ def test_v3_numeric_prompt_starts_from_past_values() -> None:
     assert "latest value plus that typical change" in src
 
 
+def test_v3_multiple_choice_uses_criteria_rationale_not_moderate_spread() -> None:
+    from forecasting_tools import MultipleChoiceQuestion
+
+    seen = {}
+
+    async def capture(self, question, prompt):
+        seen[self.prompt_version] = prompt
+        return None
+
+    q = MultipleChoiceQuestion(question_text="Which?", id_of_post=5, id_of_question=6,
+                               options=["A", "B"], resolution_criteria="Per the record.")
+    orig = main.FallTemplateBot2026._multiple_choice_prompt_to_forecast
+    main.FallTemplateBot2026._multiple_choice_prompt_to_forecast = capture
+    try:
+        for bot in (main.make_bot("none", publish=False, upgraded=True), main.make_bot("none", publish=False)):
+            asyncio.run(bot._run_forecast_on_multiple_choice(q, "research"))
+    finally:
+        main.FallTemplateBot2026._multiple_choice_prompt_to_forecast = orig
+    assert "moderate probability on most options" not in seen["v3"]
+    assert "the criteria select at resolution time" in seen["v3"]
+    assert "moderate probability on most options" in seen["v1"]  # old arm unchanged
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_v3_multiple_choice_uses_criteria_rationale_not_moderate_spread()
     test_v3_numeric_prompt_starts_from_past_values()
     test_source_urls_skip_metaculus_social_and_binaries()
     test_source_pages_block_keeps_content_and_never_raises()
