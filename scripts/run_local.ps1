@@ -1,4 +1,4 @@
-# MiniBench 봇을 이 PC에서 한 번 돌린다 (GitHub Actions 대신, 2026-11-28).
+# 봇을 이 PC에서 한 번 돌린다 (GitHub Actions 대신, 2026-11-28). 2026-12-13부터 Fall 2026 + MiniBench(tournament 모드).
 # 예약 작업이 20분마다 부른다. 키는 저장소 루트 .env 에서 main.py 가 읽는다.
 # METAC_BOT_COMMAND: optional path to a test .ps1. Runs it instead of Python and skips the .env check.
 $ErrorActionPreference = "Stop"
@@ -84,8 +84,8 @@ try {
         if ($env:METAC_BOT_COMMAND) {
             $botExit = Invoke-LoggedNative powershell.exe @("-NoProfile", "-File", $env:METAC_BOT_COMMAND)
         } else {
-            Write-RunLog "start main.py --mode minibench"
-            $botExit = Invoke-LoggedNative (Join-Path $repo ".venv\Scripts\python.exe") @("main.py", "--mode", "minibench")
+            Write-RunLog "start main.py --mode tournament"
+            $botExit = Invoke-LoggedNative (Join-Path $repo ".venv\Scripts\python.exe") @("main.py", "--mode", "tournament")
         }
     } finally {
         if ((Test-Path -LiteralPath $fcLog) -and (Get-Item -LiteralPath $fcLog).Length -gt 0) {

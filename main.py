@@ -8,6 +8,8 @@ from typing import Literal
 
 import dotenv
 
+import upgrades
+
 # Runtime helpers (env validation, banners, dependency-warning suppression).
 from bot_helpers import (
     check_environment,
@@ -147,18 +149,64 @@ SHADOW_RESEARCH = os.getenv("SHADOW_RESEARCH", "same")
 FORECAST_LOG_PATH = os.getenv("FORECAST_LOG_PATH", "forecast_log.jsonl")
 PREDICTIONS_PER_QUESTION = 3  # template default 5; 3 keeps a median at ~60% of the cost
 
+# ---- Main-arm upgrades (2026-12-13, see upgrades.py) ----
+# MAIN_UPGRADES=off restores the previous main arm exactly.
+MAIN_UPGRADES = os.getenv("MAIN_UPGRADES", "on").strip().lower()
+if MAIN_UPGRADES not in ("on", "off"):
+    raise ValueError(f"MAIN_UPGRADES must be on or off, not {MAIN_UPGRADES!r}")
+# One of the PREDICTIONS_PER_QUESTION forecasts uses a stronger model.
+# Prices from https://openrouter.ai/api/v1/models (checked 2026-12-13), USD/token.
+STRONG_MODEL_PRICES = {
+    "openrouter/openai/gpt-6.2-sol": (2.00e-6, 10.00e-6),
+    "openrouter/anthropic/claude-sonnet-5.5": (2.00e-6, 10.00e-6),
+    "openrouter/google/gemini-4-hydrogen": (1.50e-6, 7.50e-6),
+    "openrouter/anthropic/claude-opus-5.5": (4.00e-6, 20.00e-6),
+}
+STRONG_MODEL = os.getenv("STRONG_MODEL", "openrouter/openai/gpt-6.2-sol")
+if STRONG_MODEL not in STRONG_MODEL_PRICES:
+    # Without a registered price the per-run cost cap cannot see this model's spend.
+    raise ValueError(f"STRONG_MODEL {STRONG_MODEL!r} has no price in STRONG_MODEL_PRICES")
+STRONG_PREDICTIONS = int(os.getenv("STRONG_PREDICTIONS", "1"))
+if not 0 <= STRONG_PREDICTIONS <= PREDICTIONS_PER_QUESTION:
+    raise ValueError(f"STRONG_PREDICTIONS must be 0..{PREDICTIONS_PER_QUESTION}")
+MAX_SPAN_RATIO = float(os.getenv("MAX_SPAN_RATIO", str(upgrades.DEFAULT_MAX_SPAN_RATIO)))
+litellm.register_model(
+    {
+        STRONG_MODEL: {
+            "input_cost_per_token": STRONG_MODEL_PRICES[STRONG_MODEL][0],
+            "output_cost_per_token": STRONG_MODEL_PRICES[STRONG_MODEL][1],
+            "litellm_provider": "openrouter",
+            "mode": "chat",
+        }
+    }
+)
+
+
+def strong_llm() -> "CappedLlm":
+    return CappedLlm(model=STRONG_MODEL, temperature=0.3, timeout=180, allowed_tries=5)
+
 
 def arm_config_name(
     llms: dict[str, str | GeneralLlm],
     predictions: int,
     *,
     shared_research: bool = False,
-    prompt_version: Literal["v1", "v2"] = "v1",
+    prompt_version: Literal["v1", "v2", "v3"] = "v1",
+    rotation: "upgrades.ModelRotation | None" = None,
+    narrow: bool = False,
+    market: bool = False,
 ) -> str:
-    model = GeneralLlm.to_model_name(llms["default"]).removeprefix("openrouter/")
+    if rotation is None:
+        model = GeneralLlm.to_model_name(llms["default"]).removeprefix("openrouter/")
+    else:
+        names = [GeneralLlm.to_model_name(m).removeprefix("openrouter/") for m in rotation.models]
+        model = "+".join(names)
     research = "shared" if shared_research else GeneralLlm.to_model_name(llms["researcher"])
+    if market:
+        research += "+market"
     prompt = f"|prompt={prompt_version}" if prompt_version != "v1" else ""
-    return f"{model}|{predictions}x|research={research}{prompt}"
+    extra = f"|narrow={MAX_SPAN_RATIO:g}" if narrow else ""
+    return f"{model}|{predictions}x|research={research}{prompt}{extra}"
 
 
 def prediction_to_json(prediction: object, question: MetaculusQuestion) -> object:
@@ -323,8 +371,17 @@ class FallTemplateBot2026(ForecastBot):
     # question with both, concurrently, and appends one row per question to the log.
     shadow_bot: "FallTemplateBot2026 | None" = None
     research_source: "FallTemplateBot2026 | None" = None
-    prompt_version: Literal["v1", "v2"] = "v1"
+    prompt_version: Literal["v1", "v2", "v3"] = "v1"
     arm_config: str = ""
+    # Main-arm upgrades (off for the shadow arm, so the pair measures the bundle).
+    forecast_rotation: "upgrades.ModelRotation | None" = None
+    narrow_numeric: bool = False
+    market_data: bool = False
+
+    def _forecast_llm(self, question: MetaculusQuestion) -> GeneralLlm:
+        if self.forecast_rotation is None:
+            return self.get_llm("default", "llm")
+        return self.forecast_rotation.next(question.id_of_question)
 
     @cached_property
     def _shared_research(self) -> dict[int, asyncio.Future[str]]:
@@ -437,7 +494,18 @@ class FallTemplateBot2026(ForecastBot):
                 shared_research.set_exception(RuntimeError(f"{type(e).__name__}: {e}"))
             raise
         if shared_research is not None and not shared_research.done():
+            # The shadow gets the research without market data (old baseline).
             shared_research.set_result(research)
+        if self.forecast_rotation is not None:
+            # Research runs once per question before its forecasts: restart the cycle
+            # so each question gets the strong model exactly STRONG_PREDICTIONS times.
+            self.forecast_rotation.reset(question_id)
+        if self.market_data:
+            block = await upgrades.market_data_block(
+                f"{question.question_text}\n{question.background_info or ''}"
+            )
+            if block:
+                research = f"{research}\n\n{block}" if research else block
         return research
 
     async def _fetch_research(self, question: MetaculusQuestion) -> str:
@@ -563,7 +631,7 @@ class FallTemplateBot2026(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._forecast_llm(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -657,7 +725,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._forecast_llm(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
@@ -684,6 +752,21 @@ class FallTemplateBot2026(ForecastBot):
             "\nApply the question's resolution criteria exactly as written."
             if self.prompt_version == "v2"
             else ""
+        )
+        # v3 (main arm, 2026-12-13): calibrated rather than maximally wide intervals,
+        # anchored on the current value. Too-wide forecasts lost most of our points.
+        width_instruction = (
+            "You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns."
+            if self.prompt_version != "v3"
+            else clean_indents(
+                """
+                Calibration rules:
+                - Anchor on the current value (the latest data point, or market data above if given) and the time left; most quantities move little over days or weeks.
+                - Write your median first, then choose percentiles 10 and 90 so the true value falls outside them only about 1 time in 5.
+                - Too-wide distributions are scored as badly as too-narrow ones. Do not spread probability evenly over the whole allowed range.
+                Apply the question's resolution criteria exactly as written.
+                """
+            )
         )
         upper_bound_message, lower_bound_message = (
             self._create_upper_and_lower_bound_messages(question)
@@ -727,7 +810,7 @@ class FallTemplateBot2026(ForecastBot):
             (f) A brief description of an unexpected scenario that results in a high outcome.
 
             {self._get_conditional_disclaimer_if_necessary(question)}
-            You remind yourself that good forecasters are humble and set wide 90/10 confidence intervals to account for unknown unknowns.{criteria_instruction}
+            {width_instruction}{criteria_instruction}
 
             The last thing you write is your final answer as:
             "
@@ -747,7 +830,7 @@ class FallTemplateBot2026(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._forecast_llm(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -771,6 +854,10 @@ class FallTemplateBot2026(ForecastBot):
             additional_instructions=parsing_instructions,
             num_validation_samples=self._structure_output_validation_samples,
         )
+        if self.narrow_numeric:
+            percentile_list, note = narrow_percentile_list(percentile_list, question)
+            if note:
+                reasoning = f"{reasoning}\n\n{note}"
         prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
@@ -850,7 +937,7 @@ class FallTemplateBot2026(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self.get_llm("default", "llm").invoke(prompt)
+        reasoning = await self._forecast_llm(question).invoke(prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -1037,11 +1124,33 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+def narrow_percentile_list(
+    percentile_list: list[Percentile], question: NumericQuestion
+) -> tuple[list[Percentile], str]:
+    """Apply upgrades.narrow_percentiles; returns (list, note for the reasoning)."""
+    points = [(p.percentile, p.value) for p in percentile_list]
+    narrowed, factor = upgrades.narrow_percentiles(
+        points,
+        question.lower_bound,
+        question.upper_bound,
+        zero_point=getattr(question, "zero_point", None),
+        max_span_ratio=MAX_SPAN_RATIO,
+    )
+    if factor is None:
+        return percentile_list, ""
+    note = (
+        f"[Post-processing] The 10-90 interval covered more than {MAX_SPAN_RATIO:.0%} of the "
+        f"question range, so it was narrowed toward the median by a factor of {factor:.2f}."
+    )
+    return [Percentile(percentile=p, value=v) for p, v in narrowed], note
+
+
 def make_bot(
     research: str,
     publish: bool,
     *,
     research_source: FallTemplateBot2026 | None = None,
+    upgraded: bool = False,
 ) -> FallTemplateBot2026:
     llms = budget_llms(research)
     bot = FallTemplateBot2026(
@@ -1058,11 +1167,26 @@ def make_bot(
     bot.research_source = research_source
     if research_source is not None:
         bot.prompt_version = "v2"
+    if upgraded:
+        if research_source is not None:
+            raise ValueError("upgrades are for the main arm (own research) only")
+        bot.prompt_version = "v3"
+        bot.narrow_numeric = True
+        bot.market_data = True
+        if STRONG_PREDICTIONS:
+            cheap = llms["default"]
+            bot.forecast_rotation = upgrades.ModelRotation(
+                [strong_llm()] * STRONG_PREDICTIONS
+                + [cheap] * (PREDICTIONS_PER_QUESTION - STRONG_PREDICTIONS)
+            )
     bot.arm_config = arm_config_name(
         llms,
         PREDICTIONS_PER_QUESTION,
         shared_research=research_source is not None,
         prompt_version=bot.prompt_version,
+        rotation=bot.forecast_rotation,
+        narrow=bot.narrow_numeric,
+        market=bot.market_data,
     )
     return bot
 
@@ -1090,7 +1214,9 @@ if __name__ == "__main__":
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
-    template_bot = make_bot("auto", publish_to_metaculus)
+    template_bot = make_bot(
+        "auto", publish_to_metaculus, upgraded=MAIN_UPGRADES == "on"
+    )
     # Shadow arm only on scored questions (not test/cup runs). Never published.
     if run_mode in ("minibench", "tournament") and SHADOW_RESEARCH != "off":
         if SHADOW_RESEARCH == "prompt_v2":

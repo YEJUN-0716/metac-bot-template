@@ -1,0 +1,205 @@
+"""Score upgrades for the main arm (2026-12-13).
+
+1. Numeric/discrete distributions: shrink over-wide forecasts toward the median.
+2. Market data: free Yahoo Finance closes for stock tickers and currency pairs
+   named in the question, appended to the research as an anchor.
+3. Model mix: rotate the forecasting model per prediction (e.g. 1 strong + 2 cheap).
+
+Everything here is pure or network-optional so it can be tested offline.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import re
+import urllib.request
+from datetime import datetime, timezone
+
+logger = logging.getLogger(__name__)
+
+# ---- 1. Numeric narrowing -------------------------------------------------------
+
+# Largest allowed (p90 - p10) as a share of the question's range. The bot lost most
+# of its points (2026-10-22..12-02, 21 numeric/discrete questions, -57.8 spot peer)
+# by spreading p10..p90 over ~90% of the range.
+DEFAULT_MAX_SPAN_RATIO = 0.5
+
+
+def _value_at(points: list[tuple[float, float]], pct: float) -> float:
+    """Linear interpolation of a value at percentile pct from sorted (pct, value)."""
+    if pct <= points[0][0]:
+        return points[0][1]
+    for (p0, v0), (p1, v1) in zip(points, points[1:]):
+        if p0 <= pct <= p1:
+            if p1 == p0:
+                return v0
+            return v0 + (v1 - v0) * (pct - p0) / (p1 - p0)
+    return points[-1][1]
+
+
+def narrow_percentiles(
+    points: list[tuple[float, float]],
+    lower_bound: float | None,
+    upper_bound: float | None,
+    *,
+    zero_point: float | None = None,
+    max_span_ratio: float = DEFAULT_MAX_SPAN_RATIO,
+) -> tuple[list[tuple[float, float]], float | None]:
+    """Shrink (pct, value) points toward the median when p10..p90 covers more than
+    max_span_ratio of [lower_bound, upper_bound]. Returns (points, factor) where
+    factor is None when nothing changed. Order is preserved because every value is
+    scaled by the same positive factor around the median.
+
+    Log-scaled questions (zero_point set) are left alone: a linear width test would
+    misjudge them.
+    """
+    if (
+        not points
+        or lower_bound is None
+        or upper_bound is None
+        or zero_point is not None
+        or not math.isfinite(lower_bound)
+        or not math.isfinite(upper_bound)
+        or upper_bound <= lower_bound
+        or max_span_ratio <= 0
+    ):
+        return points, None
+    pts = sorted(points)
+    span = _value_at(pts, 0.9) - _value_at(pts, 0.1)
+    ratio = span / (upper_bound - lower_bound)
+    if ratio <= max_span_ratio:
+        return points, None
+    factor = max_span_ratio / ratio
+    median = _value_at(pts, 0.5)
+    return [(p, median + (v - median) * factor) for p, v in pts], factor
+
+
+# ---- 2. Market data -------------------------------------------------------------
+
+_MARKET_WORDS = re.compile(
+    r"\b(close|closing|stock|share price|shares|trade|trading|ticker|market cap|"
+    r"exchange rate|price)\b",
+    re.IGNORECASE,
+)
+# "(NVDA)", "(BRK.B)", "ticker: TSLA", "NASDAQ: AAPL"
+_TICKER = re.compile(
+    r"\(([A-Z]{1,5}(?:\.[A-Z]{1,2})?)\)"
+    r"|\b(?:ticker|NASDAQ|NYSE|symbol)\s*[:：]\s*([A-Z]{1,5}(?:\.[A-Z]{1,2})?)\b"
+)
+_CURRENCIES = (
+    "USD|EUR|JPY|GBP|CNY|KRW|CHF|AUD|CAD|INR|BRL|RUB|TRY|MXN|HKD|SGD|SEK|NOK|ZAR|ARS"
+)
+_PAIR = re.compile(rf"\b({_CURRENCIES})\s*/\s*({_CURRENCIES})\b")
+# Parenthesised acronyms that are not tickers.
+_NOT_TICKERS = {
+    "UN", "US", "USA", "UK", "EU", "GDP", "CPI", "WHO", "IMF", "ECB", "FED", "NATO",
+    "AI", "CEO", "IPO", "ETF", "OPEC", "SEC", "FDA", "BLS", "NBS", "CDC", "PPI",
+    "PMI", "ID", "UTC", "EST", "ET", "PT",
+}
+MAX_SYMBOLS = 3
+
+
+def find_market_symbols(text: str) -> list[str]:
+    """Yahoo Finance symbols for tickers and currency pairs named in the text."""
+    symbols: list[str] = []
+    for a, b in _PAIR.findall(text):
+        if a != b:
+            symbols.append(f"{a}{b}=X")
+    if _MARKET_WORDS.search(text):
+        for m in _TICKER.finditer(text):
+            sym = m.group(1) or m.group(2)
+            if sym and sym not in _NOT_TICKERS and sym not in _CURRENCIES.split("|"):
+                symbols.append(sym.replace(".", "-"))
+    seen: list[str] = []
+    for s in symbols:
+        if s not in seen:
+            seen.append(s)
+    return seen[:MAX_SYMBOLS]
+
+
+def fetch_yahoo_closes(symbol: str, days: int = 10, timeout: float = 10.0) -> dict:
+    """Recent daily closes from Yahoo's public chart endpoint (no key)."""
+    url = (
+        f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+        f"?range={days}d&interval=1d"
+    )
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    return parse_yahoo_chart(data)
+
+
+def parse_yahoo_chart(data: dict) -> dict:
+    result = data["chart"]["result"][0]
+    meta = result.get("meta", {})
+    closes = result["indicators"]["quote"][0]["close"]
+    rows = [
+        (datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d"), c)
+        for t, c in zip(result.get("timestamp") or [], closes)
+        if c is not None
+    ]
+    if not rows:
+        raise ValueError("no closes")
+    return {
+        "symbol": meta.get("symbol"),
+        "name": meta.get("longName") or meta.get("shortName") or "",
+        "currency": meta.get("currency") or "",
+        "last_price": meta.get("regularMarketPrice"),
+        "rows": rows,
+    }
+
+
+def format_market_block(quotes: list[dict], fetched_at: datetime) -> str:
+    if not quotes:
+        return ""
+    lines = [
+        "## Market data (Yahoo Finance daily closes, fetched "
+        f"{fetched_at.strftime('%Y-%m-%d %H:%M UTC')})",
+        "Use the latest value as the anchor for 'the outcome if nothing changed'.",
+    ]
+    for q in quotes:
+        closes = ", ".join(f"{d} {c:,.6g}" for d, c in q["rows"][-7:])
+        name = f" ({q['name']})" if q["name"] else ""
+        last = q["last_price"]
+        last_txt = f"; latest price {last:,.6g}" if isinstance(last, (int, float)) else ""
+        lines.append(f"- {q['symbol']}{name}, {q['currency']}: {closes}{last_txt}")
+    return "\n".join(lines)
+
+
+async def market_data_block(text: str, fetch=fetch_yahoo_closes) -> str:
+    """Market block for the question text, or "" when nothing matched or all failed.
+    Never raises: missing market data must not block a forecast."""
+    symbols = find_market_symbols(text)
+    quotes = []
+    for s in symbols:
+        try:
+            quotes.append(await asyncio.to_thread(fetch, s))
+        except Exception as e:
+            logger.warning(f"MARKET_DATA_FAILED {s}: {e!r}")
+    return format_market_block(quotes, datetime.now(timezone.utc))
+
+
+# ---- 3. Model mix ---------------------------------------------------------------
+
+
+class ModelRotation:
+    """Hands out models in a fixed cycle per question: the n-th forecast call for a
+    question gets models[n % len(models)]. With models = [strong, cheap, cheap] and
+    3 predictions per question, every question gets exactly one strong forecast."""
+
+    def __init__(self, models: list) -> None:
+        if not models:
+            raise ValueError("ModelRotation needs at least one model")
+        self.models = list(models)
+        self._counts: dict[object, int] = {}
+
+    def next(self, key: object):
+        n = self._counts.get(key, 0)
+        self._counts[key] = n + 1
+        return self.models[n % len(self.models)]
+
+    def reset(self, key: object) -> None:
+        self._counts.pop(key, None)
