@@ -314,8 +314,58 @@ def test_timing_rules_only_on_v3() -> None:
     assert main.make_bot("none", publish=False)._timing_assumption() == ""
 
 
+def test_strong_forecast_counts_twice_in_aggregation() -> None:
+    from forecasting_tools import BinaryQuestion, ReasonedPrediction
+
+    bot = main.make_bot("none", publish=False, upgraded=True)
+    assert "strong_weight=2" in bot.arm_config
+    strong = bot.forecast_rotation.models[0]
+    cheap = bot.forecast_rotation.models[1]
+    assert strong is not cheap
+    replies = {id(strong): "strong says 0.9", id(cheap): "cheap says"}
+
+    async def fake_invoke(self, prompt):
+        return replies[id(self)]
+
+    q = BinaryQuestion(question_text="x", id_of_post=77, id_of_question=78)
+    orig = type(strong).invoke
+    type(strong).invoke = fake_invoke
+    try:
+        got = [asyncio.run(bot._invoke_forecast(q, "p")) for _ in range(3)]
+    finally:
+        type(strong).invoke = orig
+    assert got == ["strong says 0.9", "cheap says", "cheap says"]
+    # The library passes bare values to aggregation; _make_prediction tags the strong one.
+    from forecasting_tools import ForecastBot
+
+    outs = iter([
+        ReasonedPrediction(prediction_value=0.9, reasoning="strong says 0.9"),
+        ReasonedPrediction(prediction_value=0.3, reasoning="cheap says"),
+        ReasonedPrediction(prediction_value=0.4, reasoning="cheap says"),
+    ])
+
+    async def fake_make(self, question, research):
+        return next(outs)
+
+    orig_make = ForecastBot._make_prediction
+    ForecastBot._make_prediction = fake_make
+    try:
+        values = [asyncio.run(bot._make_prediction(q, "r")).prediction_value for _ in range(3)]
+    finally:
+        ForecastBot._make_prediction = orig_make
+    weighted = asyncio.run(bot._aggregate_predictions(values, q))
+    assert weighted > 0.4  # the unweighted median would be 0.4
+    assert len(bot._individual_predictions[78]) == 3  # the log keeps the raw three
+    assert 78 not in bot._strong_values  # consumed, so a rerun starts clean
+    assert asyncio.run(bot._aggregate_predictions(values, q)) == 0.4
+
+    shadow = main.make_bot("none", publish=False, research_source=bot)
+    assert shadow._weighted(values, q) == values and "strong_weight" not in shadow.arm_config
+
+
 if __name__ == "__main__":
     test_narrow_shrinks_only_wide_distributions()
+    test_strong_forecast_counts_twice_in_aggregation()
     test_relevant_markets_keep_only_open_binary_on_topic()
     test_prediction_market_block_never_raises()
     test_v3_numeric_asks_for_tails_and_the_sdk_accepts_them()

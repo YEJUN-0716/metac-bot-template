@@ -167,6 +167,12 @@ if STRONG_MODEL not in STRONG_MODEL_PRICES:
     # Without a registered price the per-run cost cap cannot see this model's spend.
     raise ValueError(f"STRONG_MODEL {STRONG_MODEL!r} has no price in STRONG_MODEL_PRICES")
 STRONG_PREDICTIONS = int(os.getenv("STRONG_PREDICTIONS", "1"))
+# How many times the strong model's forecast counts when the forecasts are aggregated.
+# 2 with [strong, cheap, cheap] = the strong model is half the vote instead of a third of
+# a median that the two cheap forecasts usually decide. No extra LLM calls.
+STRONG_WEIGHT = int(os.getenv("STRONG_WEIGHT", "2"))
+if STRONG_WEIGHT < 1:
+    raise ValueError("STRONG_WEIGHT must be >= 1")
 if not 0 <= STRONG_PREDICTIONS <= PREDICTIONS_PER_QUESTION:
     raise ValueError(f"STRONG_PREDICTIONS must be 0..{PREDICTIONS_PER_QUESTION}")
 MAX_SPAN_RATIO = float(os.getenv("MAX_SPAN_RATIO", str(upgrades.DEFAULT_MAX_SPAN_RATIO)))
@@ -206,6 +212,8 @@ def arm_config_name(
         research += "+market+pm"
     prompt = f"|prompt={prompt_version}" if prompt_version != "v1" else ""
     extra = f"|narrow={MAX_SPAN_RATIO:g}" if narrow else ""
+    if rotation is not None and STRONG_WEIGHT > 1:
+        extra += f"|strong_weight={STRONG_WEIGHT}"
     return f"{model}|{predictions}x|research={research}{prompt}{extra}"
 
 
@@ -417,6 +425,46 @@ class FallTemplateBot2026(ForecastBot):
         key = question.id_of_post or question.id_of_question
         return self.forecast_rotation.next(key)
 
+    async def _invoke_forecast(self, question: MetaculusQuestion, prompt: str) -> str:
+        llm = self._forecast_llm(question)
+        reasoning = await llm.invoke(prompt)
+        if self.forecast_rotation is not None and llm is self.forecast_rotation.models[0]:
+            self._strong_reasonings.add(reasoning)
+        return reasoning
+
+    @cached_property
+    def _strong_reasonings(self) -> set[str]:
+        return set()
+
+    @cached_property
+    def _strong_values(self) -> dict[int, list]:
+        return {}
+
+    async def _make_prediction(self, question, research):
+        # The library aggregates bare prediction values, so remember which values
+        # came from the strong model while the reasoning is still attached.
+        pred = await super()._make_prediction(question, research)
+        if getattr(pred, "reasoning", None) in self._strong_reasonings:
+            self._strong_values.setdefault(question.id_of_question, []).append(
+                pred.prediction_value
+            )
+        return pred
+
+    def _weighted(self, predictions: list, question: MetaculusQuestion) -> list:
+        """Repeat each strong-model forecast so it counts STRONG_WEIGHT times."""
+        strong = self._strong_values.pop(question.id_of_question, [])
+        if STRONG_WEIGHT == 1 or self.forecast_rotation is None:
+            return list(predictions)
+        out = list(predictions)
+        for v in strong:
+            # Identity first; equality is safe too, since an equal value is the same forecast.
+            match = next((p for p in predictions if p is v), None)
+            if match is None:
+                match = next((p for p in predictions if p == v), None)
+            if match is not None:
+                out += [match] * (STRONG_WEIGHT - 1)
+        return out
+
     @cached_property
     def _shared_research(self) -> dict[int, asyncio.Future[str]]:
         return {}
@@ -430,7 +478,7 @@ class FallTemplateBot2026(ForecastBot):
         if not hasattr(self, "_individual_predictions"):
             self._individual_predictions = {}
         self._individual_predictions[question.id_of_question] = list(predictions)
-        return await super()._aggregate_predictions(predictions, question)
+        return await super()._aggregate_predictions(self._weighted(predictions, question), question)
 
     def _arm_record(self, question: MetaculusQuestion, result, role: str) -> dict:
         ok = not isinstance(result, BaseException)
@@ -665,7 +713,7 @@ class FallTemplateBot2026(ForecastBot):
         question: BinaryQuestion,
         prompt: str,
     ) -> ReasonedPrediction[float]:
-        reasoning = await self._forecast_llm(question).invoke(prompt)
+        reasoning = await self._invoke_forecast(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -760,7 +808,7 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        reasoning = await self._forecast_llm(question).invoke(prompt)
+        reasoning = await self._invoke_forecast(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         predicted_option_list: PredictedOptionList = await structure_output(
             text_to_structure=reasoning,
@@ -862,7 +910,7 @@ class FallTemplateBot2026(ForecastBot):
         question: NumericQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._forecast_llm(question).invoke(prompt)
+        reasoning = await self._invoke_forecast(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
@@ -969,7 +1017,7 @@ class FallTemplateBot2026(ForecastBot):
         question: DateQuestion,
         prompt: str,
     ) -> ReasonedPrediction[NumericDistribution]:
-        reasoning = await self._forecast_llm(question).invoke(prompt)
+        reasoning = await self._invoke_forecast(question, prompt)
         logger.info(f"Reasoning for URL {question.page_url}: {reasoning}")
         parsing_instructions = clean_indents(
             f"""
