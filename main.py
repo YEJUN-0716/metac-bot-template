@@ -48,6 +48,7 @@ from forecasting_tools import (
 import json
 import os
 import time
+from pathlib import Path
 
 import litellm
 from forecasting_tools.ai_models.resource_managers.monetary_cost_manager import (
@@ -186,6 +187,64 @@ litellm.register_model(
         }
     }
 )
+
+
+# Free second model (2026-12-13): Gemini 4 Hydrogen on Google AI Studio's free tier
+# takes one cheap slot of the main arm. Limits 5/min and 20/day, so a daily counter
+# and spacing keep it inside them; anything else (cap reached, 429, error) uses luna.
+FREE_MODEL = os.getenv("FREE_MODEL", "gemini/gemini-4-hydrogen")
+FREE_DAILY_CAP = int(os.getenv("FREE_DAILY_CAP", "18"))  # of 20; 2 left for manual checks
+FREE_MIN_INTERVAL_S = float(os.getenv("FREE_MIN_INTERVAL_S", "13"))  # 5/min -> 12 s
+FREE_QUOTA_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".local", "free_quota.json")
+litellm.register_model(
+    {
+        FREE_MODEL: {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+            "litellm_provider": FREE_MODEL.split("/", 1)[0],
+            "mode": "chat",
+        }
+    }
+)
+
+
+def free_model_enabled() -> bool:
+    return FREE_MODEL.lower() != "off" and bool(os.getenv("GEMINI_API_KEY"))
+
+
+class FreeTierLlm(CappedLlm):
+    """A free-tier model that falls back to `fallback` when the daily cap is used up
+    or the call fails. One try only: a retried 429 would burn more of the day's 20."""
+
+    def __init__(self, *args, fallback: GeneralLlm, quota: "upgrades.DailyQuota", **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fallback = fallback
+        self._quota = quota
+        self.fallbacks = 0
+
+    async def invoke(self, prompt, *args, **kwargs):
+        if not self._quota.take():
+            self.fallbacks += 1
+            logger.info("FREE_MODEL_CAP_REACHED: using fallback")
+            return await self._fallback.invoke(prompt, *args, **kwargs)
+        await self._quota.wait_turn()
+        try:
+            out = await super().invoke(prompt, *args, **kwargs)
+            if not isinstance(out, str) or not out.strip():
+                raise ValueError("empty response")
+            return out
+        except Exception as e:
+            self.fallbacks += 1
+            logger.warning(f"FREE_MODEL_FAILED: {type(e).__name__}: {str(e)[:200]}")
+            return await self._fallback.invoke(prompt, *args, **kwargs)
+
+
+def free_llm(fallback: GeneralLlm) -> FreeTierLlm:
+    quota = upgrades.DailyQuota(Path(FREE_QUOTA_FILE), FREE_DAILY_CAP, FREE_MIN_INTERVAL_S)
+    return FreeTierLlm(
+        model=FREE_MODEL, temperature=0.3, timeout=180, allowed_tries=1,
+        fallback=fallback, quota=quota,
+    )
 
 
 def strong_llm() -> "CappedLlm":
@@ -1274,9 +1333,11 @@ def make_bot(
         bot.prediction_markets = True
         if STRONG_PREDICTIONS:
             cheap = llms["default"]
+            rest = [cheap] * (PREDICTIONS_PER_QUESTION - STRONG_PREDICTIONS)
+            if rest and free_model_enabled():
+                rest[0] = free_llm(fallback=cheap)
             bot.forecast_rotation = upgrades.ModelRotation(
-                [strong_llm()] * STRONG_PREDICTIONS
-                + [cheap] * (PREDICTIONS_PER_QUESTION - STRONG_PREDICTIONS)
+                [strong_llm()] * STRONG_PREDICTIONS + rest
             )
     bot.arm_config = arm_config_name(
         llms,
