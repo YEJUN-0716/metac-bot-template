@@ -205,7 +205,7 @@ def submittable_cdf(cdf: list[float], scaling: dict) -> list[float]:
     span = out[-1] - out[0]
     out = [first + (x - out[0]) * (last - first) / span if span > 0 else first + (last - first) * i / bins
            for i, x in enumerate(out)]
-    min_step = 0.01 / bins
+    min_step = 0.01 / bins * 1.05  # 5% margin: Metaculus rounds the CDF before checking
     smallest = min(b - a for a, b in zip(out, out[1:]))
     uniform_step = (last - first) / bins
     if smallest < min_step and uniform_step > smallest:
@@ -220,7 +220,7 @@ def cdf_is_submittable(cdf: list[float], scaling: dict) -> bool:
     steps = [b - a for a, b in zip(cdf, cdf[1:])]
     lo_ok = 0.001 <= cdf[0] <= 0.999 if scaling["open_lower_bound"] else cdf[0] == 0.0
     hi_ok = 0.001 <= cdf[-1] <= 0.999 if scaling["open_upper_bound"] else math.isclose(cdf[-1], 1.0)
-    return (lo_ok and hi_ok and min(steps) >= 0.01 / bins - 1e-12
+    return (lo_ok and hi_ok and min(steps) >= 0.01 / bins * 1.01
             and max(steps) <= 0.2 * 200 / bins + 1e-12)
 
 
