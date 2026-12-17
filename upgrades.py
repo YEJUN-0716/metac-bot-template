@@ -29,6 +29,19 @@ logger = logging.getLogger(__name__)
 # by spreading p10..p90 over ~90% of the range.
 DEFAULT_MAX_SPAN_RATIO = 0.5
 
+# Binary forecasts moved toward "no" in log-odds. Off by default: on the 35 resolved
+# MiniBench binaries (2026-10..12) a -0.4 shift gained +145 peer in total, but all of it
+# came from the later half (yes rate 3/18); on the earlier half (yes rate 7/17) it lost
+# -19. See rescore.py and README "Peer score re-scoring".
+BINARY_SHIFT_VARIANT = -0.4
+
+
+def logit_shift(p: float, shift: float, lo: float = 0.01, hi: float = 0.99) -> float:
+    """Move probability p by `shift` in log-odds, then clamp to [lo, hi]."""
+    p = min(1 - 1e-6, max(1e-6, p))
+    out = 1 / (1 + math.exp(-(math.log(p / (1 - p)) + shift)))
+    return min(hi, max(lo, out))
+
 
 def _value_at(points: list[tuple[float, float]], pct: float) -> float:
     """Linear interpolation of a value at percentile pct from sorted (pct, value)."""

@@ -35,6 +35,7 @@ from forecasting_tools.ai_models.resource_managers.hard_limit_manager import (
 )
 
 import main
+import upgrades
 
 
 def _mock_llm(reply: str) -> "main.CappedLlm":
@@ -219,7 +220,8 @@ def test_binary_log_variants() -> None:
     assert row["variants"]["clamp_03_97"] == 0.03
     for bad in (math.nan, math.inf, -math.inf):
         row = main.forecast_log_row(question, [dict(arm, individual=[0.5, bad])])
-        assert row["variants"] == {"clamp_03_97": 0.97}
+        assert row["variants"] == {"clamp_03_97": 0.97,
+                                   "logit_shift_m040": upgrades.logit_shift(0.99, -0.4)}
         row = main.forecast_log_row(question, [dict(arm, individual=[bad], final=bad)])
         assert "variants" not in row
     multiple_choice = main.MultipleChoiceQuestion(question_text="Which?", options=["a", "b"])

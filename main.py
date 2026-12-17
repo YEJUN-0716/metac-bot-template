@@ -177,6 +177,11 @@ if STRONG_WEIGHT < 1:
 if not 0 <= STRONG_PREDICTIONS <= PREDICTIONS_PER_QUESTION:
     raise ValueError(f"STRONG_PREDICTIONS must be 0..{PREDICTIONS_PER_QUESTION}")
 MAX_SPAN_RATIO = float(os.getenv("MAX_SPAN_RATIO", str(upgrades.DEFAULT_MAX_SPAN_RATIO)))
+# Log-odds shift applied to every published binary forecast (negative = toward "no").
+# 0 = off. No extra LLM calls. Evidence and risk: upgrades.BINARY_SHIFT_VARIANT.
+BINARY_LOGIT_SHIFT = float(os.getenv("BINARY_LOGIT_SHIFT", "0"))
+if not -2.0 <= BINARY_LOGIT_SHIFT <= 2.0:
+    raise ValueError("BINARY_LOGIT_SHIFT must be within -2..2")
 litellm.register_model(
     {
         STRONG_MODEL: {
@@ -345,6 +350,8 @@ def forecast_log_row(question: MetaculusQuestion, arms: list[dict]) -> dict:
                 final = arm.get("final")
                 if type(final) in (int, float) and math.isfinite(final):
                     variants["clamp_03_97"] = min(0.97, max(0.03, final))
+                    if not BINARY_LOGIT_SHIFT:  # what the published forecast would be with the shift on
+                        variants["logit_shift_m040"] = upgrades.logit_shift(final, upgrades.BINARY_SHIFT_VARIANT)
                 variants = {name: value for name, value in variants.items() if math.isfinite(value)}
                 if variants:
                     row[key] = variants
@@ -554,7 +561,10 @@ class FallTemplateBot2026(ForecastBot):
         if not hasattr(self, "_individual_predictions"):
             self._individual_predictions = {}
         self._individual_predictions[question.id_of_question] = list(predictions)
-        return await super()._aggregate_predictions(self._weighted(predictions, question), question)
+        result = await super()._aggregate_predictions(self._weighted(predictions, question), question)
+        if isinstance(question, BinaryQuestion) and BINARY_LOGIT_SHIFT and isinstance(result, (int, float)):
+            result = upgrades.logit_shift(float(result), BINARY_LOGIT_SHIFT)
+        return result
 
     def _arm_record(self, question: MetaculusQuestion, result, role: str) -> dict:
         ok = not isinstance(result, BaseException)
