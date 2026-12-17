@@ -108,11 +108,17 @@ def test_continuous_scale_keeps_a_valid_cdf() -> None:
         out = fn(uniform, closed_q)
         assert out[0] == 0.0 and math.isclose(out[-1], 1.0)
         assert min(b - a for a, b in zip(out, out[1:])) >= 0.01 / (n - 1) - 1e-12
-    spiky = [0.0] * 100 + [1.0] * 101
-    out = rescore.submittable_cdf(spiky, closed_q["scaling"])
-    assert min(b - a for a, b in zip(out, out[1:])) >= 0.01 / (n - 1) - 1e-12
+    flat_spot = [0.0] * 50 + [i / 100 for i in range(101)] + [1.0] * 50
+    out = rescore.submittable_cdf(flat_spot, closed_q["scaling"])  # flat runs get the minimum step
+    assert out is not None and min(b - a for a, b in zip(out, out[1:])) >= 0.01 / (n - 1) - 1e-12
+    assert rescore.submittable_cdf([0.0] * 100 + [1.0] * 101, closed_q["scaling"]) is None  # 100% in one bin
     open_out = rescore.submittable_cdf([0.0] + [0.5] * 199 + [1.0], q["scaling"])
-    assert 0.001 <= open_out[0] and open_out[-1] <= 0.999
+    assert open_out is None or (0.001 <= open_out[0] and open_out[-1] <= 0.999)
+    # Too little mass inside an open range to reach the minimum step: rejected, not scored.
+    narrow_open = [0.700 + 0.012 * i / (n - 1) for i in range(n)]
+    assert rescore.continuous_scale(1.5)(narrow_open, q) is None or rescore.cdf_is_submittable(
+        rescore.continuous_scale(1.5)(narrow_open, q), q["scaling"])
+    assert not rescore.cdf_is_submittable([0.0] * 100 + [0.3] + [1.0] * 100, closed_q["scaling"])
     closed, flat_top = _numeric()
     flat_top = [min(1.0, x * 1.5) for x in flat_top]
     out = rescore.continuous_scale(0.8, 0.05)(flat_top, closed)
@@ -161,7 +167,8 @@ def test_shift_applies_to_binary_aggregation_only_when_set() -> None:
     try:
         got = asyncio.run(bot._aggregate_predictions([0.6, 0.6, 0.6], q))
         row = main.forecast_log_row(q, [{"role": "main", "ok": True, "individual": [0.6], "final": got}])
-        shadow = main.make_bot("none", publish=False, research_source=bot)
+        shadow = main.make_bot("none", publish=False)  # SHADOW_RESEARCH=same: no research_source
+        shadow.is_shadow = True
         shadow_got = asyncio.run(shadow._aggregate_predictions([0.6, 0.6, 0.6], q))
     finally:
         main.BINARY_LOGIT_SHIFT = 0.0

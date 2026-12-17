@@ -207,11 +207,21 @@ def submittable_cdf(cdf: list[float], scaling: dict) -> list[float]:
            for i, x in enumerate(out)]
     min_step = 0.01 / bins
     smallest = min(b - a for a, b in zip(out, out[1:]))
-    if smallest < min_step:
-        uniform_step = (last - first) / bins
+    uniform_step = (last - first) / bins
+    if smallest < min_step and uniform_step > smallest:
         e = min(1.0, (min_step - smallest) / (uniform_step - smallest))
         out = [(1 - e) * x + e * (first + uniform_step * i) for i, x in enumerate(out)]
-    return out
+    return out if cdf_is_submittable(out, scaling) else None
+
+
+def cdf_is_submittable(cdf: list[float], scaling: dict) -> bool:
+    """Metaculus' checks: ends, every step >= 0.01/bins, no step > 0.2 * 200/bins."""
+    bins = len(cdf) - 1
+    steps = [b - a for a, b in zip(cdf, cdf[1:])]
+    lo_ok = 0.001 <= cdf[0] <= 0.999 if scaling["open_lower_bound"] else cdf[0] == 0.0
+    hi_ok = 0.001 <= cdf[-1] <= 0.999 if scaling["open_upper_bound"] else math.isclose(cdf[-1], 1.0)
+    return (lo_ok and hi_ok and min(steps) >= 0.01 / bins - 1e-12
+            and max(steps) <= 0.2 * 200 / bins + 1e-12)
 
 
 CANDIDATES = {
@@ -240,12 +250,14 @@ def report(rows: list[dict]) -> list[dict]:
         half = len(sub) // 2
         actual = sum(r["peer"] for r in sub)
         for name, fn in cands.items():
-            d = [delta_peer(r, fn(r["values"], r["q"])) for r in sub]
+            new = [fn(r["values"], r["q"]) for r in sub]
+            # A candidate Metaculus would reject keeps the forecast as it was.
+            d = [0.0 if v is None else delta_peer(r, v) for r, v in zip(sub, new)]
             out.append({
                 "type": kind, "n": len(sub), "candidate": name, "actual_peer": actual,
                 "delta": sum(d), "delta_early": sum(d[:half]), "delta_late": sum(d[half:]),
                 "helped": sum(x > 0 for x in d), "hurt": sum(x < 0 for x in d),
-                "worst": min(d),
+                "worst": min(d), "rejected": sum(v is None for v in new),
             })
     return out
 
@@ -288,7 +300,8 @@ def main() -> None:
     for r in report(rows):
         print(f"{r['type']:<16} n={r['n']:<3} actual {r['actual_peer']:+7.1f}  {r['candidate']:<26}"
               f" delta {r['delta']:+7.1f}  early {r['delta_early']:+7.1f}  late {r['delta_late']:+7.1f}"
-              f"  helped {r['helped']:>2} hurt {r['hurt']:>2} worst {r['worst']:+6.1f}")
+              f"  helped {r['helped']:>2} hurt {r['hurt']:>2} worst {r['worst']:+6.1f}"
+              + (f"  not submittable {r['rejected']}" if r["rejected"] else ""))
 
 
 if __name__ == "__main__":

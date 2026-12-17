@@ -445,6 +445,7 @@ class FallTemplateBot2026(ForecastBot):
     # question with both, concurrently, and appends one row per question to the log.
     shadow_bot: "FallTemplateBot2026 | None" = None
     research_source: "FallTemplateBot2026 | None" = None
+    is_shadow: bool = False  # set on the unpublished comparison arm
     prompt_version: Literal["v1", "v2", "v3"] = "v1"
     arm_config: str = ""
     # Main-arm upgrades (off for the shadow arm, so the pair measures the bundle).
@@ -565,7 +566,7 @@ class FallTemplateBot2026(ForecastBot):
         # Main arm only (the shadow keeps the old bot for comparison). Conditional posts
         # are aggregated as one ConditionalQuestion by the SDK, so their binary legs are
         # not shifted.
-        if (isinstance(question, BinaryQuestion) and BINARY_LOGIT_SHIFT and self.research_source is None
+        if (isinstance(question, BinaryQuestion) and BINARY_LOGIT_SHIFT and not self.is_shadow
                 and isinstance(result, (int, float))):
             result = upgrades.logit_shift(float(result), BINARY_LOGIT_SHIFT)
         return result
@@ -1441,6 +1442,7 @@ if __name__ == "__main__":
             template_bot.shadow_bot = make_bot(
                 "auto" if SHADOW_RESEARCH == "same" else SHADOW_RESEARCH, publish=False
             )
+        template_bot.shadow_bot.is_shadow = True
         print(f"Shadow arm: {template_bot.shadow_bot.arm_config} (main: {template_bot.arm_config})")
 
     # Per-mode tournament URL shown in the summary banner footer. These
