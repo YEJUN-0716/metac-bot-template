@@ -44,6 +44,11 @@ Why: in 42 scored questions (2026-10-22 to 12-02) the bot lost nearly all its po
 - **Shadow arm** keeps the previous setup (luna only, prompt v2, research without market data), so each log row compares the whole bundle against the old bot.
 - `MAIN_UPGRADES=off` restores the previous main arm. Offline check: `python test_upgrades.py`.
 
+## Peer score re-scoring (2026-12-17)
+`python rescore.py --log ../metac-bot-log/logs/forecasts.jsonl` fetches every resolved question the bot posted on (read-only Metaculus GETs, no LLM calls) and shows how each candidate post-processing would have changed the peer score. It first rebuilds every baseline score from the API; a mismatch means the re-scoring is wrong. `--cache` re-runs from the saved copy. Offline check: `python test_rescore.py`.
+
+Result on 86 resolved MiniBench questions (2026-10-22..12-16, actual peer −446): no change to multiple choice or numeric survived. Flattening multiple choice and widening numeric tails both lost points; numeric forecasts already put the outcome inside p10..p90 in 32 of 40 questions and lost by being too spread out, not too narrow. Moving binaries toward "no" gained +145 at −0.4, all from the later half (yes 3/18); the earlier half (yes 7/17) lost −19. So `BINARY_LOGIT_SHIFT` (default 0, off) applies it only when set, and each binary log row records `logit_shift_m040`, the forecast the shift would have published, to judge it on new questions.
+
 ## 30min Video Tutorial
 This tutorial shows you how to set up our template bot so you can start forecasting in the tournament.
 
