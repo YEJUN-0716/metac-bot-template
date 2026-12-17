@@ -562,7 +562,11 @@ class FallTemplateBot2026(ForecastBot):
             self._individual_predictions = {}
         self._individual_predictions[question.id_of_question] = list(predictions)
         result = await super()._aggregate_predictions(self._weighted(predictions, question), question)
-        if isinstance(question, BinaryQuestion) and BINARY_LOGIT_SHIFT and isinstance(result, (int, float)):
+        # Main arm only (the shadow keeps the old bot for comparison). Conditional posts
+        # are aggregated as one ConditionalQuestion by the SDK, so their binary legs are
+        # not shifted.
+        if (isinstance(question, BinaryQuestion) and BINARY_LOGIT_SHIFT and self.research_source is None
+                and isinstance(result, (int, float))):
             result = upgrades.logit_shift(float(result), BINARY_LOGIT_SHIFT)
         return result
 

@@ -56,6 +56,20 @@ def test_multiple_choice_flatten() -> None:
     flat = rescore.mc_flatten(0.2)(vals, q)
     assert math.isclose(sum(flat), 1.0) and math.isclose(flat[1], 0.8 * 0.1 + 0.05)
     assert math.isclose(rescore.baseline_spot(q, [0.25] * 4), 0.0, abs_tol=1e-9)
+    # After an option change values follow all_options_ever, None where absent.
+    changed = dict(q, options=["a", "b", "d"], all_options_ever=["a", "b", "c", "d"], resolution="d")
+    vals = [0.5, 0.2, None, 0.3]
+    assert rescore.outcome_prob(changed, vals) == 0.3
+    assert math.isclose(rescore.baseline_spot(changed, vals), 100 * math.log(0.9) / math.log(3))
+    # A slot with no value (option added after the forecast) is scored as "Other", the last one.
+    assert rescore.outcome_prob(dict(changed, resolution="c"), vals) == 0.3
+    try:
+        rescore.outcome_prob(dict(changed, all_options_ever=None), vals)
+        raise AssertionError("misaligned options must not be read")
+    except ValueError:
+        pass
+    flat = rescore.mc_flatten(0.3)(vals, changed)
+    assert flat[2] is None and math.isclose(sum(x for x in flat if x is not None), 1.0)
 
 
 def test_continuous_buckets_and_baseline() -> None:
@@ -70,6 +84,13 @@ def test_continuous_buckets_and_baseline() -> None:
     assert abs(rescore.delta_peer(row, wider)) < 1e-6  # mixing uniform into uniform changes nothing
     log_q = dict(q, scaling=dict(q["scaling"], range_min=1, range_max=1000, zero_point=0))
     assert rescore.resolution_bucket(dict(log_q, resolution="32"), len(cdf)) == 101
+    assert rescore.resolution_bucket(dict(log_q, resolution="0"), len(cdf)) == 0  # at the zero point
+    # Metaculus edge rule: interior bins right-closed, range_min -> 1, range_max -> N.
+    for value, bucket in (("50", 100), ("0", 1), ("100", 200), ("0.5", 1), ("0.50001", 2)):
+        assert rescore.resolution_bucket(dict(q, resolution=value), len(cdf)) == bucket, value
+    date_q = {"type": "date", "resolution": "2026-01-01T00:00:00Z",
+              "scaling": dict(q["scaling"], range_min=1767225600.0 - 100, range_max=1767225600.0 + 100)}
+    assert rescore.resolution_bucket(date_q, len(cdf)) == 100
 
 
 def test_continuous_scale_keeps_a_valid_cdf() -> None:
@@ -80,6 +101,22 @@ def test_continuous_scale_keeps_a_valid_cdf() -> None:
         out = fn(cdf, q)
         assert len(out) == n and all(b > a for a, b in zip(out, out[1:]))
         assert 0 <= out[0] and out[-1] <= 1
+    low = [0.001 + 0.3 * i / (n - 1) for i in range(n)]  # most mass above the range
+    assert len(rescore.continuous_scale(0.9, 0.05)(low, q)) == n
+    closed_q, uniform = _numeric()
+    for fn in (rescore.continuous_scale(1.5), rescore.continuous_scale(0.8, 0.05)):
+        out = fn(uniform, closed_q)
+        assert out[0] == 0.0 and math.isclose(out[-1], 1.0)
+        assert min(b - a for a, b in zip(out, out[1:])) >= 0.01 / (n - 1) - 1e-12
+    spiky = [0.0] * 100 + [1.0] * 101
+    out = rescore.submittable_cdf(spiky, closed_q["scaling"])
+    assert min(b - a for a, b in zip(out, out[1:])) >= 0.01 / (n - 1) - 1e-12
+    open_out = rescore.submittable_cdf([0.0] + [0.5] * 199 + [1.0], q["scaling"])
+    assert 0.001 <= open_out[0] and open_out[-1] <= 0.999
+    closed, flat_top = _numeric()
+    flat_top = [min(1.0, x * 1.5) for x in flat_top]
+    out = rescore.continuous_scale(0.8, 0.05)(flat_top, closed)
+    assert out[-1] <= 1.0 and all(b >= a for a, b in zip(out, out[1:]))
 
 
 def test_self_check_and_report() -> None:
@@ -98,8 +135,11 @@ def test_rows_from_posts_skips_unscored() -> None:
                              "my_forecasts": {"history": [{"forecast_values": [0.4, 0.6]}],
                                               "score_data": {"peer_score": peer, "baseline_score": 1,
                                                              "coverage": 1}}}}
+    twice = post("yes", 1.0)
+    twice["question"]["my_forecasts"]["history"] *= 2
     rows = rescore.rows_from_posts({"1": post("yes", 3.0), "2": post("annulled", 1.0),
-                                    "3": post("no", None), "4": post(None, 2.0)})
+                                    "3": post("no", None), "4": post(None, 2.0),
+                                    "5": {"group_of_questions": {}}, "6": twice})
     assert [r["pid"] for r in rows] == [1]
 
 
@@ -121,9 +161,12 @@ def test_shift_applies_to_binary_aggregation_only_when_set() -> None:
     try:
         got = asyncio.run(bot._aggregate_predictions([0.6, 0.6, 0.6], q))
         row = main.forecast_log_row(q, [{"role": "main", "ok": True, "individual": [0.6], "final": got}])
+        shadow = main.make_bot("none", publish=False, research_source=bot)
+        shadow_got = asyncio.run(shadow._aggregate_predictions([0.6, 0.6, 0.6], q))
     finally:
         main.BINARY_LOGIT_SHIFT = 0.0
     assert math.isclose(got, upgrades.logit_shift(0.6, -0.4))
+    assert shadow_got == 0.6  # the shadow arm stays the old bot
     assert "logit_shift_m040" not in row["variants"]  # already published shifted
 
 

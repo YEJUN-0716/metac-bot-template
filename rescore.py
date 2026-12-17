@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from datetime import datetime
 import math
 import os
 import time
@@ -38,23 +39,42 @@ def _location(scaling: dict, value: float) -> float:
     lo, hi, zp = scaling["range_min"], scaling["range_max"], scaling["zero_point"]
     if zp is None:
         return (value - lo) / (hi - lo)
-    return math.log((value - zp) / (lo - zp)) / math.log((hi - zp) / (lo - zp))
+    ratio = (value - zp) / (lo - zp)
+    if ratio <= 0:  # at or past the zero point: below the range
+        return -1.0
+    return math.log(ratio) / math.log((hi - zp) / (lo - zp))
 
 
 def resolution_bucket(q: dict, n_cdf: int) -> int:
-    """Index into pmf_from_cdf(): 0 = below range, n_cdf = above range."""
+    """Index into pmf_from_cdf(): 0 = below range, n_cdf = above range.
+    Same rule as Metaculus utils/the_math/formulas.py unscaled_location_to_bucket_index:
+    interior bins are right-closed, exactly range_min is bin 1, exactly range_max bin N."""
     r = q["resolution"]
     if r == "below_lower_bound":
         return 0
     if r == "above_upper_bound":
         return n_cdf
-    x = _location(q["scaling"], float(r))
+    value = datetime.fromisoformat(r.replace("Z", "+00:00")).timestamp() if q["type"] == "date" else float(r)
+    x = _location(q["scaling"], value)
+    bins = n_cdf - 1
     if x < 0:
         return 0
     if x > 1:
         return n_cdf
-    bins = n_cdf - 1
-    return min(int(x * bins), bins - 1) + 1
+    if x == 1:
+        return bins
+    return max(int(x * bins + 1 - 1e-10), 1)
+
+
+def _option_names(q: dict, values: list) -> list[str]:
+    """Option names in forecast_values order. After an option change Metaculus sends one
+    value per option ever offered (None for options absent at forecast time)."""
+    ever = q.get("all_options_ever") or []
+    if ever and len(ever) == len(values):
+        return ever
+    if len(q["options"]) == len(values):
+        return q["options"]
+    raise ValueError("forecast values do not line up with the options")
 
 
 def outcome_prob(q: dict, values: list[float]) -> float:
@@ -63,7 +83,8 @@ def outcome_prob(q: dict, values: list[float]) -> float:
     if t == "binary":
         return values[1] if q["resolution"] == "yes" else values[0]
     if t == "multiple_choice":
-        return values[q["options"].index(q["resolution"])]
+        p = values[_option_names(q, values).index(q["resolution"])]
+        return values[-1] if p is None else p  # Metaculus scores a missing slot as "Other"
     return pmf_from_cdf(values)[resolution_bucket(q, len(values))]
 
 
@@ -72,7 +93,7 @@ def baseline_spot(q: dict, values: list[float]) -> float:
     if q["type"] == "binary":
         return 100 * math.log(p * 2) / math.log(2)
     if q["type"] == "multiple_choice":
-        k = len(q["options"])
+        k = sum(v is not None for v in values)
         return 100 * math.log(p * k) / math.log(k)
     n = len(values)
     b = resolution_bucket(q, n)
@@ -85,15 +106,25 @@ def baseline_spot(q: dict, values: list[float]) -> float:
 
 
 def rows_from_posts(posts: dict) -> list[dict]:
-    """Scored rows: one per resolved question with the bot's own forecast and score."""
+    """Scored rows: one per resolved question with the bot's own forecast and score.
+    Skipped: group/conditional posts (no single question), unresolved or annulled
+    questions, questions the bot re-forecast (one value cannot stand for several
+    windows), and outcomes the forecast has no value for."""
     rows = []
     for pid, post in posts.items():
-        q = post["question"]
+        q = post.get("question")
+        if not q:
+            continue
         mf = q.get("my_forecasts") or {}
         sd = mf.get("score_data") or {}
         if q.get("resolution") in (None, "annulled", "ambiguous") or not mf.get("history"):
             continue
-        if sd.get("peer_score") is None:
+        if sd.get("peer_score") is None or len(mf["history"]) != 1:
+            continue
+        try:
+            if outcome_prob(q, mf["history"][0]["forecast_values"]) in (None, 0):
+                continue
+        except (ValueError, KeyError, TypeError, IndexError):
             continue
         rows.append({
             "pid": int(pid), "q": q, "values": mf["history"][-1]["forecast_values"],
@@ -105,6 +136,8 @@ def rows_from_posts(posts: dict) -> list[dict]:
 
 
 def delta_peer(row: dict, new_values: list[float]) -> float:
+    """Approximation: drops the K/(K-1) factor (K = forecasters in the crowd mean,
+    ~540 on MiniBench, so under 0.2%)."""
     q = row["q"]
     half = 0.5 if q["type"] in CONTINUOUS else 1.0
     old, new = outcome_prob(q, row["values"]), outcome_prob(q, new_values)
@@ -127,8 +160,8 @@ def binary_shift(shift: float) -> Callable:
 
 def mc_flatten(weight: float) -> Callable:
     def f(values, q):
-        k = len(values)
-        return [(1 - weight) * p + weight / k for p in values]
+        k = sum(p is not None for p in values)
+        return [None if p is None else (1 - weight) * p + weight / k for p in values]
     return f
 
 
@@ -137,7 +170,7 @@ def continuous_scale(scale: float, uniform_weight: float = 0.0) -> Callable:
     uniform CDF. Out-of-range masses at each end are kept."""
     def f(c, q):
         n = len(c)
-        m = next(i for i, v in enumerate(c) if v >= 0.5) / (n - 1)
+        m = next((i for i, v in enumerate(c) if v >= 0.5), n - 1) / (n - 1)
 
         def old(y):
             if y <= 0:
@@ -154,10 +187,31 @@ def continuous_scale(scale: float, uniform_weight: float = 0.0) -> Callable:
         hi = 0.99 if s["open_upper_bound"] else 1.0
         out = [(1 - uniform_weight) * a + uniform_weight * (lo + (hi - lo) * i / (n - 1))
                for i, a in enumerate(new)]
-        for i in range(1, n):
-            out[i] = max(out[i], out[i - 1] + 5e-5)
-        return out
+        return submittable_cdf(out, s)
     return f
+
+
+def submittable_cdf(cdf: list[float], scaling: dict) -> list[float]:
+    """Make a CDF pass Metaculus' checks (questions/serializers/common.py): closed ends
+    at exactly 0 / 1, open ends within [0.001, 0.999], every step >= 0.01 / bins.
+    Rescales between the ends, then mixes in just enough uniform for the step."""
+    n = len(cdf)
+    bins = n - 1
+    first = min(max(cdf[0], 0.001), 0.999) if scaling["open_lower_bound"] else 0.0
+    last = min(max(cdf[-1], 0.001), 0.999) if scaling["open_upper_bound"] else 1.0
+    out = list(cdf)
+    for i in range(1, n):  # non-decreasing
+        out[i] = max(out[i], out[i - 1])
+    span = out[-1] - out[0]
+    out = [first + (x - out[0]) * (last - first) / span if span > 0 else first + (last - first) * i / bins
+           for i, x in enumerate(out)]
+    min_step = 0.01 / bins
+    smallest = min(b - a for a, b in zip(out, out[1:]))
+    if smallest < min_step:
+        uniform_step = (last - first) / bins
+        e = min(1.0, (min_step - smallest) / (uniform_step - smallest))
+        out = [(1 - e) * x + e * (first + uniform_step * i) for i, x in enumerate(out)]
+    return out
 
 
 CANDIDATES = {
